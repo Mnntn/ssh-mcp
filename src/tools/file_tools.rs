@@ -138,50 +138,51 @@ impl SshMcpServer {
         let r_upper = if params.recursive { " -R" } else { "" };
         let path = shell_quote(&params.path);
 
-        let cmd =
-            match params.action.as_str() {
-                "delete" => {
-                    let flag = if params.recursive { "-rf" } else { "-f" };
-                    format!("{sudo}rm {flag} {path}")
-                }
-                "mkdir" => format!("{sudo}mkdir -p {path}"),
-                "chmod" => {
-                    let perms = params
-                        .permissions
-                        .as_deref()
-                        .ok_or_else(|| invalid_err("'permissions' required for chmod"))?;
-                    format!("{sudo}chmod{r_upper} {perms} {path}")
-                }
-                "chown" => {
-                    let owner = params
-                        .owner
-                        .as_deref()
-                        .ok_or_else(|| invalid_err("'owner' required for chown"))?;
-                    format!("{sudo}chown{r_upper} {} {path}", shell_quote(owner))
-                }
-                "find" => {
-                    let pattern = params.pattern.as_deref().unwrap_or("*");
-                    format!("find {path} -name {} 2>&1", shell_quote(pattern))
-                }
-                "copy" => {
-                    let dest = params
-                        .destination
-                        .as_deref()
-                        .ok_or_else(|| invalid_err("'destination' required for copy"))?;
-                    format!("{sudo}cp{r} {path} {}", shell_quote(dest))
-                }
-                "move" => {
-                    let dest = params
-                        .destination
-                        .as_deref()
-                        .ok_or_else(|| invalid_err("'destination' required for move"))?;
-                    format!("{sudo}mv {path} {}", shell_quote(dest))
-                }
-                other => return Err(invalid_err(format!(
+        let cmd = match params.action.as_str() {
+            "delete" => {
+                let flag = if params.recursive { "-rf" } else { "-f" };
+                format!("{sudo}rm {flag} {path}")
+            }
+            "mkdir" => format!("{sudo}mkdir -p {path}"),
+            "chmod" => {
+                let perms = params
+                    .permissions
+                    .as_deref()
+                    .ok_or_else(|| invalid_err("'permissions' required for chmod"))?;
+                format!("{sudo}chmod{r_upper} {perms} {path}")
+            }
+            "chown" => {
+                let owner = params
+                    .owner
+                    .as_deref()
+                    .ok_or_else(|| invalid_err("'owner' required for chown"))?;
+                format!("{sudo}chown{r_upper} {} {path}", shell_quote(owner))
+            }
+            "find" => {
+                let pattern = params.pattern.as_deref().unwrap_or("*");
+                format!("find {path} -name {} 2>&1", shell_quote(pattern))
+            }
+            "copy" => {
+                let dest = params
+                    .destination
+                    .as_deref()
+                    .ok_or_else(|| invalid_err("'destination' required for copy"))?;
+                format!("{sudo}cp{r} {path} {}", shell_quote(dest))
+            }
+            "move" => {
+                let dest = params
+                    .destination
+                    .as_deref()
+                    .ok_or_else(|| invalid_err("'destination' required for move"))?;
+                format!("{sudo}mv {path} {}", shell_quote(dest))
+            }
+            other => {
+                return Err(invalid_err(format!(
                     "Unknown action '{}'. Use: delete | mkdir | chmod | chown | find | copy | move",
                     other
-                ))),
-            };
+                )))
+            }
+        };
 
         let mut conn = conn_arc.lock().await;
         let (exit_code, stdout, stderr) = exec_command(&mut conn.handle, &cmd, 30_000)
