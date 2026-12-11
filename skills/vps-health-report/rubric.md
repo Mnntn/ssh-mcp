@@ -1,8 +1,7 @@
 # VPS health-report rubric
 
 The rules that make every VPS report comparable. The filling agent follows these
-exactly — severity and status are not judgment calls. Mirrors the switch
-`../health-report/rubric.md` pattern, adapted for Linux/Ubuntu servers.
+exactly — severity and status are not judgment calls. Adapted for Linux/Ubuntu servers.
 
 ## Severity criteria
 

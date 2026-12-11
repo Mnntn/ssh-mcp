@@ -1,18 +1,18 @@
 ---
 name: vps-health-report
-description: Use when asked for a health check, health report, server report, or re-check of a Linux/Ubuntu VPS or server reached through the SSH-Connect server. Runs the standard read-only diagnostic battery (system & services, security hardening, SSL & web reachability, patch & maintenance) and generates a standardized HTML report plus a JSON sidecar in reports/. Automatically produces a delta (Resolved / Still open / New) when a previous report exists for the same host.
+description: Use when asked for a health check, health report, server report, or re-check of a Linux/Ubuntu VPS or server reached through the ssh-mcp server. Runs the standard read-only diagnostic battery (system & services, security hardening, SSL & web reachability, patch & maintenance) and generates a standardized HTML report plus a JSON sidecar in reports/. Automatically produces a delta (Resolved / Still open / New) when a previous report exists for the same host.
 ---
 
 # VPS Health Report
 
-Produces a **standardized, comparable** health report for a Linux/Ubuntu server, the
-server-side counterpart to the switch `health-report` skill. The format is frozen so
+Produces a **standardized, comparable** health report for a Linux/Ubuntu server.
+The format is frozen so
 every report (and every re-check) looks the same and can be diffed over time.
 
 ## When to use
 
 Any request like "health check / health report / status report / re-check" for a VPS or
-Linux server. For network switches/routers use the `health-report` skill instead.
+Linux server.
 
 ## Inputs
 
