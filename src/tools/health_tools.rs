@@ -10,21 +10,20 @@
 //!   - `svc|NAME=STATE`          → a systemd service state
 //!   - `cert|DOMAIN=DAYS`        → days until a cert expires
 //!   - `http|DOMAIN=CODE`        → HTTP status for a vhost
-//! (`|` is used as the inner separator so domain names containing dots are safe.)
+//!     (`|` is used as the inner separator so domain names containing dots are safe.)
 
 use rmcp::{
     ErrorData,
     handler::server::wrapper::Parameters,
-    model::CallToolResult,
+    model::{CallToolResult, Content},
     tool, tool_router,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::server::SshConnectServer;
+use crate::server::SshMcpServer;
 use crate::state::{exec_command, SshConnection};
-use crate::tools::util::json_result;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -104,7 +103,7 @@ fn num_or_str(v: &str) -> Value {
 }
 
 #[tool_router(router = health_tool_router, vis = "pub(crate)")]
-impl SshConnectServer {
+impl SshMcpServer {
     #[tool(description = "Run the standard VPS health battery over an existing ssh_connect connection and return structured JSON across system, security, ssl_web, and maintenance. Pair with the vps-health-report skill to score and render an HTML report. Optional: domains[] (else derived from certbot), categories[] to limit scope.")]
     async fn vps_health_check(
         &self,
@@ -237,6 +236,13 @@ fn err_obj(msg: &str) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("_error".into(), Value::String(msg.to_string()));
     m
+}
+
+/// Wrap structured data into a successful MCP tool result, rendered as pretty
+/// JSON text so the model can read it directly.
+fn json_result(value: serde_json::Value) -> CallToolResult {
+    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+    CallToolResult::success(vec![Content::text(text)])
 }
 
 #[cfg(test)]

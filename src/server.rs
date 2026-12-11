@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use rmcp::{
     ServerHandler,
     handler::server::router::tool::ToolRouter,
@@ -10,9 +8,7 @@ use rmcp::{
     RoleServer,
 };
 
-use crate::config::Inventory;
 use crate::state::ConnectionPool;
-use crate::transport::SessionManager;
 
 /// The broker role this process plays (see [`crate::broker`]).
 ///
@@ -29,43 +25,30 @@ pub enum ServerRole {
 
 /// The MCP server struct. Must be Clone — every field is Arc-backed.
 ///
-/// Two session registries coexist:
-/// - [`pool`](Self::pool): exec-per-channel SSH connections for the server-ops
-///   tools (`ssh_connect`/`ssh_exec`, all `vps_*`/`ubuntu_*` tools), which
-///   capture exit codes and run SFTP.
-/// - [`sessions`](Self::sessions): persistent interactive console sessions
-///   (SSH PTY / Telnet / Serial) for the switch/console tools (`connect`,
-///   `run_command`, `enable`, …).
+/// [`pool`](Self::pool) holds the exec-per-channel SSH connections used by all
+/// tools (`ssh_connect`/`ssh_exec`, `vps_*`, `ubuntu_service_control`); they
+/// capture exit codes and run SFTP.
 #[derive(Clone)]
-pub struct SshConnectServer {
+pub struct SshMcpServer {
     pub pool: ConnectionPool,
-    pub sessions: SessionManager,
-    pub inventory: Arc<Inventory>,
     pub role: ServerRole,
-    pub(crate) tool_router: ToolRouter<SshConnectServer>,
+    pub(crate) tool_router: ToolRouter<SshMcpServer>,
 }
 
-impl SshConnectServer {
-    fn build_router() -> ToolRouter<SshConnectServer> {
+impl SshMcpServer {
+    fn build_router() -> ToolRouter<SshMcpServer> {
         Self::ssh_tool_router()
-            + Self::ubuntu_tool_router()
             + Self::system_tool_router()
             + Self::file_tool_router()
             + Self::service_tool_router()
-            + Self::database_tool_router()
             + Self::extras_tool_router()
             + Self::health_tool_router()
-            + Self::session_tool_router()
-            + Self::interactive_tool_router()
-            + Self::switch_tool_router()
     }
 
     /// Build an Owner server with fresh local state.
     pub fn new() -> Self {
         Self {
             pool: ConnectionPool::new(),
-            sessions: SessionManager::new(),
-            inventory: Arc::new(Inventory::load_default()),
             role: ServerRole::Owner,
             tool_router: Self::build_router(),
         }
@@ -77,8 +60,6 @@ impl SshConnectServer {
     pub fn new_proxy(peer: rmcp::Peer<rmcp::RoleClient>) -> Self {
         Self {
             pool: ConnectionPool::new(),
-            sessions: SessionManager::new(),
-            inventory: Arc::new(Inventory::load_default()),
             role: ServerRole::Proxy(peer),
             tool_router: Self::build_router(),
         }
@@ -89,7 +70,7 @@ impl SshConnectServer {
 /// The macro generates call_tool(), list_tools(), and get_tool() using self.tool_router.
 /// We provide get_info() manually so the macro skips auto-generation.
 #[tool_handler(router = self.tool_router)]
-impl ServerHandler for SshConnectServer {
+impl ServerHandler for SshMcpServer {
     /// Broker-aware dispatch. An Owner runs the tool against its live
     /// connections; a Proxy forwards the whole `tools/call` to the owner over
     /// the named pipe so sessions are shared across all MCP clients.
@@ -117,20 +98,16 @@ impl ServerHandler for SshConnectServer {
                 .build(),
         )
         .with_server_info(Implementation::new(
-            "ssh-connect",
+            "ssh-mcp",
             env!("CARGO_PKG_VERSION"),
         ))
         .with_instructions(
-            "SSH-Connect: unified remote management over SSH, Telnet, and Serial. \
-             Two interaction styles share one session registry: \
-             (1) Server ops — ssh_connect, then ssh_exec (exit codes), ssh_upload_file/ssh_download_file/ssh_list_files (SFTP), \
-             vps_system_stats, vps_logs, vps_process, vps_file_read, vps_file_ops, vps_cron, \
-             ubuntu_service_control, vps_nginx_config, ubuntu_nginx_control, ubuntu_update_packages, ubuntu_ssl_certificate, \
-             ubuntu_website_deployment, ubuntu_ufw_firewall, ubuntu_mysql, vps_redis, vps_docker; \
-             vps_health_check (one-call structured health battery — pair with the vps-health-report skill). \
-             (2) Interactive console / network switches — connect (ssh|telnet|serial), then run_command/run_commands, \
-             enable, login, expect_send, run_on_fleet; list_com_ports, list_hosts, switch_backup_config, switch_network_diagnostics. \
-             Call ssh_disconnect / disconnect when done."
+            "ssh-mcp: SSH administration of Linux servers. \
+             Call ssh_connect first (host may be a ~/.ssh/config alias), then ssh_exec (exit codes), \
+             ssh_upload_file/ssh_download_file/ssh_list_files (SFTP), \
+             vps_system_stats, vps_logs, vps_process, vps_file_read, vps_file_ops, vps_cron, vps_docker, \
+             ubuntu_service_control, vps_health_check (one-call structured health battery). \
+             Call ssh_disconnect when done."
                 .to_string(),
         )
     }

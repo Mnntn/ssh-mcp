@@ -6,7 +6,7 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
-use crate::server::SshConnectServer;
+use crate::server::SshMcpServer;
 use crate::state::exec_command;
 
 fn internal_err(msg: impl ToString) -> ErrorData {
@@ -82,7 +82,7 @@ struct CronParams {
 // ── tool implementations ──────────────────────────────────────────────────────
 
 #[tool_router(router = file_tool_router, vis = "pub(crate)")]
-impl SshConnectServer {
+impl SshMcpServer {
     #[tool(description = "Read a remote file's contents. Optionally limit to N lines from the start (head) or end (from_end=true, tail). Good for inspecting nginx configs, PHP ini, .env files, phpBB3 config.php.")]
     async fn vps_file_read(
         &self,

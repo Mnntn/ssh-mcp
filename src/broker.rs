@@ -1,27 +1,26 @@
-//! Single-owner broker so multiple `ssh-connect` instances (one spawned per MCP
-//! client) cooperate instead of fighting over exclusive resources like a serial
-//! port.
+//! Single-owner broker so multiple `ssh-mcp` instances (one spawned per MCP
+//! client) cooperate and share one set of live SSH connections.
 //!
 //! On startup each instance tries to own a per-machine rendezvous endpoint:
-//! - **Windows:** a named pipe (`\\.\pipe\ssh-connect-broker-v1`).
+//! - **Windows:** a named pipe (`\\.\pipe\ssh-mcp-broker-v1`).
 //! - **Unix (Linux/macOS):** a Unix domain socket under `$XDG_RUNTIME_DIR`
-//!   (falling back to the temp dir), e.g. `ssh-connect-broker-v1.sock`.
+//!   (falling back to the temp dir), e.g. `ssh-mcp-broker-v1.sock`.
 //!
 //! The winner is the **owner**: it holds the real connection registries (all
-//! live SSH/Telnet/serial sessions and COM ports) and serves the endpoint to
+//! live SSH connections) and serves the endpoint to
 //! peers. Each connecting peer gets a full MCP server bound to the *same*
-//! Arc-backed state, so `connect` in one client and `run_command` from another
-//! operate on the same device. The losers are **proxies**: they open the
+//! Arc-backed state, so `ssh_connect` in one client and `ssh_exec` from another
+//! operate on the same connection. The losers are **proxies**: they open the
 //! endpoint as an MCP *client* and the stdio-facing server forwards every
 //! `tools/call` to the owner. Tool *schemas* are identical across processes
 //! (same binary), so `tools/list` is always answered locally.
 //!
 //! On a platform with neither transport, every instance is a standalone owner.
 
-use crate::server::SshConnectServer;
+use crate::server::SshMcpServer;
 
 #[cfg(windows)]
-pub const DEFAULT_PIPE: &str = r"\\.\pipe\ssh-connect-broker-v1";
+pub const DEFAULT_PIPE: &str = r"\\.\pipe\ssh-mcp-broker-v1";
 
 /// The outcome of broker election, used by `main` to build the server.
 pub enum Election {
@@ -61,7 +60,7 @@ where
             Some(peer)
         }
         Err(e) => {
-            tracing::warn!(error = %e, "ssh-connect: proxy handshake to owner failed");
+            tracing::warn!(error = %e, "ssh-mcp: proxy handshake to owner failed");
             None
         }
     }
@@ -75,28 +74,28 @@ pub async fn elect() -> Election {
 
     match ServerOptions::new().first_pipe_instance(true).create(DEFAULT_PIPE) {
         Ok(server) => {
-            tracing::info!(pipe = DEFAULT_PIPE, "ssh-connect: BROKER OWNER (holds devices, serves peers)");
+            tracing::info!(pipe = DEFAULT_PIPE, "ssh-mcp: BROKER OWNER (holds connections, serves peers)");
             Election::Owner(OwnerListener(server))
         }
         Err(_) => {
             for _ in 0..40 {
                 if let Ok(client) = ClientOptions::new().open(DEFAULT_PIPE) {
                     if let Some(peer) = handshake_client(client).await {
-                        tracing::info!(pipe = DEFAULT_PIPE, "ssh-connect: PROXY to existing broker");
+                        tracing::info!(pipe = DEFAULT_PIPE, "ssh-mcp: PROXY to existing broker");
                         return Election::Proxy(peer);
                     }
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            tracing::warn!("ssh-connect: no broker reachable; running standalone owner");
+            tracing::warn!("ssh-mcp: no broker reachable; running standalone owner");
             Election::OwnerLocal
         }
     }
 }
 
 #[cfg(windows)]
-pub async fn serve_owner(listener: OwnerListener, owner: SshConnectServer) {
+pub async fn serve_owner(listener: OwnerListener, owner: SshMcpServer) {
     use rmcp::ServiceExt;
     use tokio::net::windows::named_pipe::ServerOptions;
 
@@ -134,11 +133,11 @@ fn socket_path() -> std::path::PathBuf {
     // dir so distinct users don't collide on a shared /tmp.
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         if !dir.is_empty() {
-            return std::path::Path::new(&dir).join("ssh-connect-broker-v1.sock");
+            return std::path::Path::new(&dir).join("ssh-mcp-broker-v1.sock");
         }
     }
     let user = std::env::var("USER").unwrap_or_else(|_| "default".to_string());
-    std::env::temp_dir().join(format!("ssh-connect-broker-v1-{user}.sock"))
+    std::env::temp_dir().join(format!("ssh-mcp-broker-v1-{user}.sock"))
 }
 
 #[cfg(unix)]
@@ -150,7 +149,7 @@ pub async fn elect() -> Election {
     // If a live owner is already listening, attach as a proxy.
     if let Ok(stream) = UnixStream::connect(&path).await {
         if let Some(peer) = handshake_client(stream).await {
-            tracing::info!(socket = %path.display(), "ssh-connect: PROXY to existing broker");
+            tracing::info!(socket = %path.display(), "ssh-mcp: PROXY to existing broker");
             return Election::Proxy(peer);
         }
     }
@@ -160,25 +159,25 @@ pub async fn elect() -> Election {
     let _ = std::fs::remove_file(&path);
     match UnixListener::bind(&path) {
         Ok(listener) => {
-            tracing::info!(socket = %path.display(), "ssh-connect: BROKER OWNER (holds devices, serves peers)");
+            tracing::info!(socket = %path.display(), "ssh-mcp: BROKER OWNER (holds connections, serves peers)");
             Election::Owner(OwnerListener(listener))
         }
         Err(_) => {
             // Lost a race with another starting instance — try once more to attach.
             if let Ok(stream) = UnixStream::connect(&path).await {
                 if let Some(peer) = handshake_client(stream).await {
-                    tracing::info!(socket = %path.display(), "ssh-connect: PROXY to existing broker");
+                    tracing::info!(socket = %path.display(), "ssh-mcp: PROXY to existing broker");
                     return Election::Proxy(peer);
                 }
             }
-            tracing::warn!("ssh-connect: no broker reachable; running standalone owner");
+            tracing::warn!("ssh-mcp: no broker reachable; running standalone owner");
             Election::OwnerLocal
         }
     }
 }
 
 #[cfg(unix)]
-pub async fn serve_owner(listener: OwnerListener, owner: SshConnectServer) {
+pub async fn serve_owner(listener: OwnerListener, owner: SshMcpServer) {
     use rmcp::ServiceExt;
 
     let listener = listener.0;

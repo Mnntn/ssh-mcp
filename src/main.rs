@@ -3,17 +3,13 @@ use rmcp::{ServiceExt, transport::stdio};
 use tracing_subscriber::{EnvFilter, fmt};
 
 mod broker;
-mod config;
-mod discovery;
-mod error;
 mod server;
 mod ssh_config;
 mod state;
 mod tools;
-mod transport;
 
 use broker::Election;
-use server::SshConnectServer;
+use server::SshMcpServer;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -30,13 +26,13 @@ async fn main() -> Result<()> {
     let server = match broker::elect().await {
         #[cfg(any(windows, unix))]
         Election::Owner(listener) => {
-            let owner = SshConnectServer::new();
+            let owner = SshMcpServer::new();
             tokio::spawn(broker::serve_owner(listener, owner.clone()));
             owner
         }
         #[cfg(any(windows, unix))]
-        Election::Proxy(peer) => SshConnectServer::new_proxy(peer),
-        Election::OwnerLocal => SshConnectServer::new(),
+        Election::Proxy(peer) => SshMcpServer::new_proxy(peer),
+        Election::OwnerLocal => SshMcpServer::new(),
     };
 
     let service = server

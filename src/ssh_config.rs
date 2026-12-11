@@ -1,14 +1,14 @@
 //! OpenSSH client-config (`~/.ssh/config`) resolution and ssh-agent authentication.
 //!
 //! `russh` implements the SSH protocol and nothing around it: it does not read
-//! the user's client config, and it does not talk to ssh-agent. Both tool
-//! families therefore used to demand an explicit host, username and either a
+//! the user's client config, and it does not talk to ssh-agent. The
+//! tools therefore used to demand an explicit host, username and either a
 //! password or a key path — so a host that plain `ssh <alias>` reaches with no
 //! arguments at all could not be reached here without restating its whole
 //! configuration.
 //!
-//! This module supplies the two missing pieces and is shared by the server-ops
-//! path (`ssh_connect`) and the interactive-console path (`connect`):
+//! This module supplies the two missing pieces and is used by the
+//! `ssh_connect` tool:
 //!
 //! * [`lookup`] resolves a `Host` alias to HostName/User/Port/IdentityFile by
 //!   asking the local `ssh` for its own answer (`ssh -G`), rather than
@@ -275,7 +275,7 @@ async fn agent_auth<H: Handler>(
                 certificate,
                 comment,
             } => (
-                PublicKey::try_from(certificate.public_key().clone()).ok(),
+                Some(PublicKey::from(certificate.public_key().clone())),
                 comment.clone(),
             ),
         };
@@ -355,7 +355,7 @@ mod tests {
     /// Write `body` to a uniquely named temp file and hand back its path.
     fn temp_config(body: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "ssh-connect-test-{}-{:?}.config",
+            "ssh-mcp-test-{}-{:?}.config",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -477,7 +477,7 @@ mod tests {
     async fn unusable_config_degrades_to_the_local_account() {
         // ssh exits 255 on a config it cannot read or parse; resolution must
         // still hand back something connectable.
-        let path = std::env::temp_dir().join("ssh-connect-definitely-absent.config");
+        let path = std::env::temp_dir().join("ssh-mcp-definitely-absent.config");
         let resolved = lookup_in("anything", &path).await;
 
         assert_eq!(resolved.hostname, None);

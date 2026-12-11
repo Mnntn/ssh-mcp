@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::server::SshConnectServer;
+use crate::server::SshMcpServer;
 use crate::ssh_config::{self, Credentials};
 use crate::state::{SshConnection, VpsClientHandler, exec_command, host_key_policy};
 
@@ -113,7 +113,7 @@ struct SshDisconnectParams {
 // ── tool implementations ──────────────────────────────────────────────────────
 
 #[tool_router(router = ssh_tool_router, vis = "pub(crate)")]
-impl SshConnectServer {
+impl SshMcpServer {
     #[tool(description = "Connect to a remote server via SSH. Returns a connectionId used in all subsequent commands. `host` may be a Host alias from ~/.ssh/config: HostName/User/Port/IdentityFile come from the local `ssh -G`, so username defaults to the local account exactly as with `ssh`. Authenticates with password, private key, or ssh-agent (tried in that order).")]
     async fn ssh_connect(
         &self,

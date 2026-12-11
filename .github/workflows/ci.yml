@@ -26,4 +26,4 @@ jobs:
         run: cargo build --verbose
 
       - name: Test
-        run: cargo test --bin ssh-connect --verbose
+        run: cargo test --bin ssh-mcp --verbose

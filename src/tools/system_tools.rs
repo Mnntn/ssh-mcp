@@ -7,7 +7,7 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::server::SshConnectServer;
+use crate::server::SshMcpServer;
 use crate::state::exec_command;
 
 fn internal_err(msg: impl ToString) -> ErrorData {
@@ -75,7 +75,7 @@ struct ProcessParams {
 // ── tool implementations ──────────────────────────────────────────────────────
 
 #[tool_router(router = system_tool_router, vis = "pub(crate)")]
-impl SshConnectServer {
+impl SshMcpServer {
     #[tool(description = "Get disk usage, memory, CPU count, load average, and OS info in a single call. Good first check for any VPS issue.")]
     async fn vps_system_stats(
         &self,

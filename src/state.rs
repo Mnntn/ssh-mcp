@@ -6,9 +6,9 @@ use tokio::sync::Mutex;
 /// How to treat the server's host key on connect.
 ///
 /// Default is [`HostKeyPolicy::AcceptAny`] so existing flows keep working. Set
-/// the `SSHCONNECT_HOST_KEY_CHECK` env var (or the legacy `VPS_HOST_KEY_CHECK`)
-/// to `tofu` (or `1`/`true`/`on`/`yes`) to enable trust-on-first-use
-/// verification against `~/.ssh-connect/known_hosts`: the first key seen for a
+/// the `SSH_MCP_HOST_KEY_CHECK` env var (or the older `SSHCONNECT_HOST_KEY_CHECK`
+/// / `VPS_HOST_KEY_CHECK`) to `tofu` (or `1`/`true`/`on`/`yes`) to enable trust-on-first-use
+/// verification against `~/.ssh-mcp/known_hosts`: the first key seen for a
 /// host is recorded, and any later mismatch refuses the connection (possible
 /// MITM).
 #[derive(Clone)]
@@ -25,7 +25,9 @@ pub fn host_key_policy() -> HostKeyPolicy {
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "tofu" | "1" | "true" | "on" | "yes"))
             .unwrap_or(false)
     };
-    if enabled("SSHCONNECT_HOST_KEY_CHECK") || enabled("VPS_HOST_KEY_CHECK") {
+    if enabled("SSH_MCP_HOST_KEY_CHECK")
+        || enabled("SSHCONNECT_HOST_KEY_CHECK")
+        || enabled("VPS_HOST_KEY_CHECK") {
         HostKeyPolicy::Tofu(known_hosts_path())
     } else {
         HostKeyPolicy::AcceptAny
@@ -33,10 +35,15 @@ pub fn host_key_policy() -> HostKeyPolicy {
 }
 
 fn known_hosts_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".ssh-connect")
-        .join("known_hosts")
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let path = home.join(".ssh-mcp").join("known_hosts");
+    // Keep using the pins of the pre-rename `~/.ssh-connect/` directory when
+    // only that one exists.
+    let old = home.join(".ssh-connect").join("known_hosts");
+    if !path.exists() && old.exists() {
+        return old;
+    }
+    path
 }
 
 /// SSH client handler. Carries the target identity and host-key policy so
@@ -182,7 +189,7 @@ pub async fn exec_command(
             Ok(Some(russh::ChannelMsg::Data { ref data })) => {
                 stdout.push_str(&String::from_utf8_lossy(data));
             }
-            Ok(Some(russh::ChannelMsg::ExtendedData { ref data, ext })) if ext == 1 => {
+            Ok(Some(russh::ChannelMsg::ExtendedData { ref data, ext: 1 })) => {
                 stderr.push_str(&String::from_utf8_lossy(data));
             }
             Ok(Some(russh::ChannelMsg::ExitStatus { exit_status })) => {

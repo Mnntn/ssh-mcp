@@ -43,29 +43,29 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           dir="target/${{ matrix.target }}/release"
-          tar -czf "ssh-connect-${{ matrix.target }}.tar.gz" -C "$dir" ssh-connect
+          tar -czf "ssh-mcp-${{ matrix.target }}.tar.gz" -C "$dir" ssh-mcp
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path "target/${{ matrix.target }}/release/ssh-connect.exe" `
-            -DestinationPath "ssh-connect-${{ matrix.target }}.zip"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/ssh-mcp.exe" `
+            -DestinationPath "ssh-mcp-${{ matrix.target }}.zip"
 
       - name: Attach to release
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
           files: |
-            ssh-connect-${{ matrix.target }}.tar.gz
-            ssh-connect-${{ matrix.target }}.zip
+            ssh-mcp-${{ matrix.target }}.tar.gz
+            ssh-mcp-${{ matrix.target }}.zip
 
       - name: Upload workflow artifact (non-tag runs)
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/upload-artifact@v4
         with:
-          name: ssh-connect-${{ matrix.target }}
+          name: ssh-mcp-${{ matrix.target }}
           path: |
-            ssh-connect-${{ matrix.target }}.tar.gz
-            ssh-connect-${{ matrix.target }}.zip
+            ssh-mcp-${{ matrix.target }}.tar.gz
+            ssh-mcp-${{ matrix.target }}.zip
           if-no-files-found: ignore
