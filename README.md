@@ -1,3 +1,22 @@
+# ssh-mcp
+
+Форк [mixelpixx/SSH-Connect](https://github.com/mixelpixx/SSH-Connect): MCP-сервер на Rust для работы агентов с серверами по SSH. Мы адаптируем его под администрирование своих серверов и прода, вместо Node-версии [mcp-ssh-manager](https://github.com/bvisible/mcp-ssh-manager).
+
+Что меняем относительно оригинала (план в issues репозитория):
+
+- убираем Telnet, Serial, инструменты для сетевого оборудования и `ubuntu_*`;
+- имя сервера работает как ID соединения, сервер подключается сам при первом вызове;
+- политика `readonly` и `restricted`, журнал аудита, строгая проверка host key по умолчанию;
+- переносим из mcp-ssh-manager туннели, группы серверов, сессии с состоянием, Postgres и rsync.
+
+Замер 11.12.2026 на macOS arm64: процесс-владелец с открытым соединением занимает 10,7 МБ RSS, прокси брокера 9,6 МБ. Node-версия mcp-ssh-manager 3.7.0 на той же работе заняла 93,2 МБ.
+
+Папка `reference/mcp-ssh-manager-3.7.0/` содержит исходник mcp-ssh-manager (MIT). По нему мы переносим недостающие инструменты.
+
+Ниже — README оригинала без изменений.
+
+---
+
 # SSH-Connect
 
 A Rust [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for
