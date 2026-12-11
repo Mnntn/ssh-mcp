@@ -1,6 +1,6 @@
 use anyhow::Result;
-use rmcp::{ServiceExt, transport::stdio};
-use tracing_subscriber::{EnvFilter, fmt};
+use rmcp::{transport::stdio, ServiceExt};
+use tracing_subscriber::{fmt, EnvFilter};
 
 mod broker;
 mod server;

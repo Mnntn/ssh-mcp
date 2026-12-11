@@ -72,9 +72,15 @@ where
 pub async fn elect() -> Election {
     use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
 
-    match ServerOptions::new().first_pipe_instance(true).create(DEFAULT_PIPE) {
+    match ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(DEFAULT_PIPE)
+    {
         Ok(server) => {
-            tracing::info!(pipe = DEFAULT_PIPE, "ssh-mcp: BROKER OWNER (holds connections, serves peers)");
+            tracing::info!(
+                pipe = DEFAULT_PIPE,
+                "ssh-mcp: BROKER OWNER (holds connections, serves peers)"
+            );
             Election::Owner(OwnerListener(server))
         }
         Err(_) => {

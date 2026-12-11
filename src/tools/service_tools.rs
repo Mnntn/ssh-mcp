@@ -1,8 +1,7 @@
 use rmcp::{
-    ErrorData,
     handler::server::wrapper::Parameters,
     model::{CallToolResult, Content},
-    tool, tool_router,
+    tool, tool_router, ErrorData,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -49,7 +48,9 @@ struct ServiceControlParams {
 
 #[tool_router(router = service_tool_router, vis = "pub(crate)")]
 impl SshMcpServer {
-    #[tool(description = "Control any systemd service. action: start | stop | restart | reload | status | enable | disable | is-active | is-enabled | logs. Examples: mysql, php8.2-fpm, redis-server, cron, nginx.")]
+    #[tool(
+        description = "Control any systemd service. action: start | stop | restart | reload | status | enable | disable | is-active | is-enabled | logs. Examples: mysql, php8.2-fpm, redis-server, cron, nginx."
+    )]
     async fn ubuntu_service_control(
         &self,
         Parameters(params): Parameters<ServiceControlParams>,
@@ -88,7 +89,11 @@ impl SshMcpServer {
             "exit_code: {}\n{}{}",
             exit_code,
             stdout,
-            if stderr.is_empty() { String::new() } else { format!("\n[stderr]\n{}", stderr) }
+            if stderr.is_empty() {
+                String::new()
+            } else {
+                format!("\n[stderr]\n{}", stderr)
+            }
         ))]))
     }
 }

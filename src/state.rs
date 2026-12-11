@@ -22,12 +22,18 @@ pub fn host_key_policy() -> HostKeyPolicy {
     let enabled = |var: &str| {
         std::env::var(var)
             .ok()
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "tofu" | "1" | "true" | "on" | "yes"))
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "tofu" | "1" | "true" | "on" | "yes"
+                )
+            })
             .unwrap_or(false)
     };
     if enabled("SSH_MCP_HOST_KEY_CHECK")
         || enabled("SSHCONNECT_HOST_KEY_CHECK")
-        || enabled("VPS_HOST_KEY_CHECK") {
+        || enabled("VPS_HOST_KEY_CHECK")
+    {
         HostKeyPolicy::Tofu(known_hosts_path())
     } else {
         HostKeyPolicy::AcceptAny
@@ -102,7 +108,11 @@ impl russh::client::Handler for VpsClientHandler {
             let _ = std::fs::create_dir_all(parent);
         }
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
             let _ = writeln!(f, "{} {}", id, key_line);
         }
         let fp = server_public_key.fingerprint(Default::default());
@@ -176,8 +186,7 @@ pub async fn exec_command(
     let mut exit_code = 0i32;
     let mut timed_out = false;
 
-    let deadline =
-        tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
 
     loop {
         match tokio::time::timeout_at(deadline, channel.wait()).await {

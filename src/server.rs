@@ -1,11 +1,6 @@
 use rmcp::{
-    ServerHandler,
-    handler::server::router::tool::ToolRouter,
-    handler::server::tool::ToolCallContext,
-    model::*,
-    service::RequestContext,
-    tool_handler,
-    RoleServer,
+    handler::server::router::tool::ToolRouter, handler::server::tool::ToolCallContext, model::*,
+    service::RequestContext, tool_handler, RoleServer, ServerHandler,
 };
 
 use crate::state::ConnectionPool;

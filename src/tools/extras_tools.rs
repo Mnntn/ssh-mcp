@@ -1,8 +1,7 @@
 use rmcp::{
-    ErrorData,
     handler::server::wrapper::Parameters,
     model::{CallToolResult, Content},
-    tool, tool_router,
+    tool, tool_router, ErrorData,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -52,7 +51,9 @@ struct DockerParams {
 
 #[tool_router(router = extras_tool_router, vis = "pub(crate)")]
 impl SshMcpServer {
-    #[tool(description = "Docker container management. action: ps | start | stop | restart | logs | exec | pull | inspect. Use 'container' for name/ID, 'command' for exec, 'image' for pull.")]
+    #[tool(
+        description = "Docker container management. action: ps | start | stop | restart | logs | exec | pull | inspect. Use 'container' for name/ID, 'command' for exec, 'image' for pull."
+    )]
     async fn vps_docker(
         &self,
         Parameters(params): Parameters<DockerParams>,
@@ -64,7 +65,9 @@ impl SshMcpServer {
         let sudo = if params.sudo { "sudo " } else { "" };
 
         let require_container = || {
-            params.container.as_deref()
+            params
+                .container
+                .as_deref()
                 .ok_or_else(|| invalid_err("'container' required for this action"))
         };
 
@@ -95,9 +98,11 @@ impl SshMcpServer {
             ))),
         };
 
-        let timeout_ms = params
-            .timeout_ms
-            .unwrap_or(if params.action == "pull" { 300_000 } else { 60_000 });
+        let timeout_ms = params.timeout_ms.unwrap_or(if params.action == "pull" {
+            300_000
+        } else {
+            60_000
+        });
 
         let mut conn = conn_arc.lock().await;
         let (exit_code, stdout, stderr) = exec_command(&mut conn.handle, &cmd, timeout_ms)
@@ -108,7 +113,11 @@ impl SshMcpServer {
             "exit_code: {}\n{}{}",
             exit_code,
             stdout,
-            if stderr.is_empty() { String::new() } else { format!("\n[stderr]\n{}", stderr) }
+            if stderr.is_empty() {
+                String::new()
+            } else {
+                format!("\n[stderr]\n{}", stderr)
+            }
         ))]))
     }
 }
