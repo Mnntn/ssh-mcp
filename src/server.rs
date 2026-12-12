@@ -18,6 +18,7 @@ use crate::inventory::HostKeyMode;
 use crate::inventory::{self, InventoryStore, LoadState, Resolved, Server, ADHOC_PREFIX};
 use crate::known_hosts::{self, HostCheck};
 use crate::policy::{self, Decision, Plan, Settings};
+use crate::session::Sessions;
 use crate::ssh_config::{self, Credentials, HostDefaults};
 use crate::state::{
     client_config, exec_command, ConnectionPool, ExecError, SshConnection, VpsClientHandler,
@@ -59,6 +60,8 @@ pub struct SshMcpServer {
     pub(crate) tunnels: Tunnels,
     /// ssh-mcp's own known_hosts file and the old read-only ones.
     pub known_hosts: known_hosts::Store,
+    /// Persistent shell sessions of the owner.
+    pub(crate) sessions: Sessions,
     pub(crate) tool_router: ToolRouter<SshMcpServer>,
 }
 
@@ -74,6 +77,7 @@ impl SshMcpServer {
             + Self::tunnel_tool_router()
             + Self::group_tool_router()
             + Self::host_key_tool_router()
+            + Self::session_tool_router()
     }
 
     /// Build an Owner server with fresh local state.
@@ -91,6 +95,7 @@ impl SshMcpServer {
             audit: Arc::new(AuditLog::default()),
             tunnels: Tunnels::default(),
             known_hosts: known_hosts::Store::default_paths(),
+            sessions: Sessions::default(),
             tool_router: Self::build_router(),
         }
     }
@@ -107,6 +112,7 @@ impl SshMcpServer {
             audit: Arc::new(AuditLog::default()),
             tunnels: Tunnels::default(),
             known_hosts: known_hosts::Store::default_paths(),
+            sessions: Sessions::default(),
             tool_router: Self::build_router(),
         }
     }
@@ -422,6 +428,33 @@ impl SshMcpServer {
                     retried = true;
                 }
                 Err(e) => return Err(internal_err(format!("{key}: {e}"))),
+            }
+        }
+    }
+
+    /// Start `bash` without a PTY on a new channel of `server`'s connection,
+    /// for a persistent session. Returns the server's pool key with it. Same
+    /// connect and retry rules as [`Self::sftp`].
+    pub(crate) async fn shell(
+        &self,
+        server: &str,
+    ) -> Result<(String, russh::Channel<russh::client::Msg>), ErrorData> {
+        let target = self.resolve(server).await?;
+        let key = target_key(&target);
+        let mut retried = false;
+        loop {
+            let (conn, guard) = self.checked_connection(&target).await?;
+            match open_shell(&guard.handle).await {
+                Ok(channel) => return Ok((key.to_string(), channel)),
+                Err(e) => {
+                    drop(guard);
+                    self.pool.evict(key, &conn).await;
+                    if retried || matches!(target, Resolved::Adhoc(_)) {
+                        return Err(internal_err(format!("{key}: {e}")));
+                    }
+                    tracing::warn!(server = %key, error = %e, "shell not started; reconnecting and retrying once");
+                    retried = true;
+                }
             }
         }
     }
@@ -789,6 +822,21 @@ pub(crate) async fn connect_raw(
     russh::client::connect(config, (host, port), handler).await
 }
 
+/// A channel running `bash`, which reads its commands from the channel.
+async fn open_shell(
+    handle: &russh::client::Handle<VpsClientHandler>,
+) -> Result<russh::Channel<russh::client::Msg>, String> {
+    let channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("cannot open SSH channel: {e}"))?;
+    channel
+        .exec(true, "bash")
+        .await
+        .map_err(|e| format!("cannot start bash: {e}"))?;
+    Ok(channel)
+}
+
 /// Open an SFTP subsystem session on an existing SSH handle.
 async fn open_sftp(
     handle: &mut russh::client::Handle<VpsClientHandler>,
@@ -851,6 +899,7 @@ impl ServerHandler for SshMcpServer {
              ssh_upload_file/ssh_download_file/ssh_list_files (SFTP), ssh_sync (rsync), \
              vps_system_stats, vps_logs, vps_process, vps_file_read, vps_file_ops, vps_cron, vps_docker, \
              ubuntu_service_control, vps_health_check (one-call structured health battery). \
+             ssh_session_start/send/list/close keep a bash session with its cwd and variables. \
              ssh_disconnect closes a connection. \
              Host keys are checked strictly against known_hosts: an unknown or changed key refuses \
              the connection; ssh_host_key shows, verifies and (with a checked fingerprint) accepts keys."
@@ -871,16 +920,19 @@ pub(crate) mod tests {
     use russh::{Channel, ChannelId, Disconnect};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[derive(Clone, Default)]
     pub(crate) struct Counters {
         pub(crate) conns: Arc<AtomicUsize>,
         pub(crate) execs: Arc<AtomicUsize>,
-        handles: Arc<std::sync::Mutex<Vec<russh::server::Handle>>>,
+        pub(crate) handles: Arc<std::sync::Mutex<Vec<russh::server::Handle>>>,
     }
 
     struct TestHandler {
         c: Counters,
+        /// stdin of the system `bash` behind each shell-session channel.
+        shells: std::collections::HashMap<ChannelId, tokio::process::ChildStdin>,
     }
 
     impl russh::server::Handler for TestHandler {
@@ -916,6 +968,11 @@ pub(crate) mod tests {
         ) -> Result<(), Self::Error> {
             self.c.execs.fetch_add(1, Ordering::SeqCst);
             session.channel_success(channel)?;
+            if data == b"bash" {
+                let stdin = spawn_bash(channel, session.handle());
+                self.shells.insert(channel, stdin);
+                return Ok(());
+            }
             if data == b"drop" {
                 session.disconnect(Disconnect::ByApplication, "bye", "")?;
                 return Ok(());
@@ -926,6 +983,65 @@ pub(crate) mod tests {
             session.close(channel)?;
             Ok(())
         }
+
+        async fn data(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            if let Some(stdin) = self.shells.get_mut(&channel) {
+                let _ = stdin.write_all(data).await;
+            }
+            Ok(())
+        }
+
+        /// The client closed the channel: end of stdin ends its `bash`.
+        async fn channel_close(
+            &mut self,
+            channel: ChannelId,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.shells.remove(&channel);
+            Ok(())
+        }
+    }
+
+    /// The system `bash`, wired to one channel of the test server.
+    fn spawn_bash(id: ChannelId, handle: russh::server::Handle) -> tokio::process::ChildStdin {
+        use std::process::Stdio;
+        let mut child = tokio::process::Command::new("bash")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut out = child.stdout.take().unwrap();
+        let mut err = child.stderr.take().unwrap();
+        tokio::spawn(async move {
+            let (mut o, mut e) = ([0u8; 4096], [0u8; 4096]);
+            let (mut out_open, mut err_open) = (true, true);
+            while out_open || err_open {
+                tokio::select! {
+                    n = out.read(&mut o), if out_open => match n {
+                        Ok(n) if n > 0 => { let _ = handle.data(id, o[..n].to_vec()).await; }
+                        _ => out_open = false,
+                    },
+                    n = err.read(&mut e), if err_open => match n {
+                        Ok(n) if n > 0 => {
+                            let _ = handle.extended_data(id, 1, e[..n].to_vec()).await;
+                        }
+                        _ => err_open = false,
+                    },
+                }
+            }
+            let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(1);
+            let _ = handle.exit_status_request(id, code as u32).await;
+            let _ = handle.eof(id).await;
+            let _ = handle.close(id).await;
+        });
+        stdin
     }
 
     /// Seed of the host key of [`start_server`].
@@ -990,6 +1106,7 @@ pub(crate) mod tests {
                 counters.conns.fetch_add(1, Ordering::SeqCst);
                 let handler = TestHandler {
                     c: counters.clone(),
+                    shells: Default::default(),
                 };
                 if let Ok(running) =
                     russh::server::run_stream(config.clone(), stream, handler).await
