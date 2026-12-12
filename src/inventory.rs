@@ -11,7 +11,7 @@
 //!
 //! This module parses and checks the policy fields (`mode`, `confirm`,
 //! `allow_patterns`, `deny_patterns`, `audit`, `host_key`). `crate::policy`
-//! enforces them; `host_key` is #19.
+//! enforces them; `crate::known_hosts` enforces `host_key`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -45,7 +45,7 @@ pub enum Confirm {
     Writes,
 }
 
-/// Host key mode (ADR section 4). Parsed only; #19 enforces it.
+/// Host key mode (ADR section 4), enforced by `crate::known_hosts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HostKeyMode {
@@ -298,6 +298,14 @@ pub fn parse(text: &str, path: &Path) -> Result<Inventory, String> {
                 inv.defaults = value
                     .try_into()
                     .map_err(|e: toml::de::Error| format!("{file}: [defaults]: {}", msg(&e)))?;
+                // ADR 4.4: only one named server may loosen the check.
+                if inv.defaults.host_key != HostKeyMode::Strict {
+                    return Err(format!(
+                        "{file}: [defaults]: host_key = \"{}\" is not allowed; [defaults] is \
+                         always strict. Set it in [servers.<name>] for one server",
+                        inv.defaults.host_key.as_str()
+                    ));
+                }
             }
             "audit" => {
                 inv.audit = value
@@ -991,6 +999,15 @@ host_key = "accept-new"
         assert_eq!(home.host.as_deref(), Some("192.168.1.10"));
         assert_eq!(home.user.as_deref(), Some("admin"));
         assert_eq!(home.host_key, HostKeyMode::AcceptNew);
+    }
+
+    #[test]
+    fn defaults_cannot_loosen_host_key() {
+        for mode in ["accept-new", "accept-any"] {
+            let e = parse(&format!("[defaults]\nhost_key = \"{mode}\"\n"), &p()).unwrap_err();
+            assert!(e.contains("[defaults] is always strict"), "{e}");
+        }
+        parse("[defaults]\nhost_key = \"strict\"\n", &p()).unwrap();
     }
 
     #[test]

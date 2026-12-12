@@ -384,6 +384,14 @@ async fn a_dropped_ssh_connection_closes_the_tunnel() {
 async fn ssh_disconnect_closes_tunnels_of_a_one_off_connection() {
     let rig = rig("tun-adhoc-inv", "unrestricted").await;
     let (port, _other) = start_sshd().await;
+    // One-off connections are strict: trust the second server's key.
+    crate::known_hosts::append(
+        &rig.dir.join("known_hosts"),
+        &format!("[127.0.0.1]:{port}"),
+        &crate::server::tests::test_host_key(crate::server::tests::TEST_SEED),
+        false,
+    )
+    .unwrap();
     let out = rig
         .call(
             "ssh_connect",

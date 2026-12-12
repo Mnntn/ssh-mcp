@@ -14,12 +14,13 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::audit::AuditLog;
 use crate::confirm::{self, Outcome};
+use crate::inventory::HostKeyMode;
 use crate::inventory::{self, InventoryStore, LoadState, Resolved, Server, ADHOC_PREFIX};
+use crate::known_hosts::{self, HostCheck};
 use crate::policy::{self, Decision, Plan, Settings};
 use crate::ssh_config::{self, Credentials, HostDefaults};
 use crate::state::{
-    client_config, exec_command, host_key_policy, ConnectionPool, ExecError, SshConnection,
-    VpsClientHandler,
+    client_config, exec_command, ConnectionPool, ExecError, SshConnection, VpsClientHandler,
 };
 use crate::tunnel::Tunnels;
 
@@ -56,6 +57,8 @@ pub struct SshMcpServer {
     pub audit: Arc<AuditLog>,
     /// Open SSH tunnels of the owner.
     pub(crate) tunnels: Tunnels,
+    /// ssh-mcp's own known_hosts file and the old read-only ones.
+    pub known_hosts: known_hosts::Store,
     pub(crate) tool_router: ToolRouter<SshMcpServer>,
 }
 
@@ -70,6 +73,7 @@ impl SshMcpServer {
             + Self::sync_tool_router()
             + Self::tunnel_tool_router()
             + Self::group_tool_router()
+            + Self::host_key_tool_router()
     }
 
     /// Build an Owner server with fresh local state.
@@ -86,6 +90,7 @@ impl SshMcpServer {
             role: ServerRole::Owner,
             audit: Arc::new(AuditLog::default()),
             tunnels: Tunnels::default(),
+            known_hosts: known_hosts::Store::default_paths(),
             tool_router: Self::build_router(),
         }
     }
@@ -101,6 +106,7 @@ impl SshMcpServer {
             role: ServerRole::Proxy(peer, stdio),
             audit: Arc::new(AuditLog::default()),
             tunnels: Tunnels::default(),
+            known_hosts: known_hosts::Store::default_paths(),
             tool_router: Self::build_router(),
         }
     }
@@ -121,26 +127,58 @@ pub(crate) struct Endpoint {
     pub port: u16,
     pub user: Option<String>,
     pub identity_files: Vec<PathBuf>,
+    pub known_hosts: known_hosts::SshKnownHosts,
+    /// What the owner types to check the key by hand (ADR 4.2).
+    pub ssh_hint: String,
 }
 
 impl Endpoint {
     pub(crate) fn of(server: &Server, d: HostDefaults) -> Self {
         let mut identity_files: Vec<PathBuf> = server.identity_file.iter().cloned().collect();
         identity_files.extend(d.identity_files);
+        let host = server
+            .host
+            .clone()
+            .or(d.hostname)
+            .unwrap_or_else(|| server.ssh_alias.clone());
+        let port = server.port.or(d.port).unwrap_or(22);
+        let ssh_hint = if server.host.is_none() && server.port.is_none() {
+            format!("ssh {}", server.ssh_alias)
+        } else {
+            ssh_hint(&host, port)
+        };
         Self {
-            host: server
-                .host
-                .clone()
-                .or(d.hostname)
-                .unwrap_or_else(|| server.ssh_alias.clone()),
-            port: server.port.or(d.port).unwrap_or(22),
+            host,
+            port,
             user: server.user.clone().or(d.username),
             identity_files,
+            known_hosts: d.known_hosts,
+            ssh_hint,
         }
     }
 }
 
+/// `ssh host` or `ssh -p port host`.
+pub(crate) fn ssh_hint(host: &str, port: u16) -> String {
+    if port == 22 {
+        format!("ssh {host}")
+    } else {
+        format!("ssh -p {port} {host}")
+    }
+}
+
 impl SshMcpServer {
+    /// The host key check of one connection (ADR 4.1).
+    pub(crate) fn host_check(
+        &self,
+        host: &str,
+        port: u16,
+        ssh: &known_hosts::SshKnownHosts,
+        mode: HostKeyMode,
+    ) -> HostCheck {
+        HostCheck::new(host, port, ssh, &self.known_hosts, mode)
+    }
+
     fn ssh_config_file(&self) -> PathBuf {
         self.ssh_config
             .clone()
@@ -205,7 +243,17 @@ impl SshMcpServer {
             )
         })?;
         let (password, passphrase) = inventory::env_secrets(&server.name);
-        let mut session = open_session(&ep.host, ep.port, forward_to).await?;
+        let check = self.host_check(&ep.host, ep.port, &ep.known_hosts, server.host_key);
+        let mut session = open_session(
+            &ep.host,
+            ep.port,
+            &check,
+            Some(&server.name),
+            &ep.ssh_hint,
+            forward_to,
+        )
+        .await?;
+        self.note_host_key(server, &check);
         let used = ssh_config::authenticate(
             &mut session,
             Credentials {
@@ -225,6 +273,54 @@ impl SshMcpServer {
             port: ep.port,
             username,
         })
+    }
+
+    /// Warn and audit what the host key check let through without a match:
+    /// `accept-any` on every connect, `accept-new` when it learned a key
+    /// (ADR 4.4).
+    fn note_host_key(&self, server: &Server, check: &HostCheck) {
+        let Some(seen) = check.seen() else { return };
+        let event = match (server.host_key, seen.learned) {
+            (HostKeyMode::AcceptAny, _) => {
+                tracing::warn!(
+                    server = %server.name,
+                    key = %known_hosts::describe(&seen.key),
+                    status = seen.verdict.status(),
+                    "host_key = accept-any: the host key was NOT checked"
+                );
+                "unchecked"
+            }
+            (HostKeyMode::AcceptNew, Some(line)) => {
+                tracing::info!(
+                    server = %server.name,
+                    key = %known_hosts::describe(&seen.key),
+                    file = %check.own.display(),
+                    line,
+                    "host_key = accept-new: learned a new host key"
+                );
+                "learned"
+            }
+            _ => return,
+        };
+        if !server.audit {
+            return;
+        }
+        let state = self.inventory.current();
+        let record = json!({
+            "id": confirm::request_id(),
+            "ts": crate::audit::now(),
+            "phase": "host_key",
+            "server": server.name,
+            "host_key": server.host_key.as_str(),
+            "event": event,
+            "lookup": check.name,
+            "status": seen.verdict.status(),
+            "key": known_hosts::describe(&seen.key),
+            "pid": std::process::id(),
+        });
+        if let Value::Object(o) = record {
+            self.audit.write(&self.audit_path(&state), &o);
+        }
     }
 
     /// A live connection for `target`, locked for one operation. Connects a
@@ -650,23 +746,47 @@ fn lost_message(key: &str, e: &str) -> String {
     )
 }
 
-/// TCP connect and key exchange, with keepalive on.
+/// TCP connect and key exchange, with keepalive on. The host key is judged
+/// by `check`; a refused key gives the error of ADR 4.2. `server` is the
+/// name for `ssh_host_key accept`, `None` for one-off hosts.
 pub(crate) async fn open_session(
     host: &str,
     port: u16,
+    check: &HostCheck,
+    server: Option<&str>,
+    ssh_hint: &str,
     forward_to: Option<u16>,
 ) -> Result<russh::client::Handle<VpsClientHandler>, String> {
+    let addr = format!("{host}:{port}");
+    let result = connect_raw(host, port, check, forward_to).await;
+    match result {
+        Ok(h) => Ok(h),
+        Err(e) => Err(match check.seen() {
+            Some(seen) if !seen.accepted => {
+                format!(
+                    "SSH connect to {addr}: {}",
+                    check.refusal(&seen, server, ssh_hint)
+                )
+            }
+            _ => format!("SSH connect to {addr}: {e}"),
+        }),
+    }
+}
+
+/// TCP connect and key exchange only.
+pub(crate) async fn connect_raw(
+    host: &str,
+    port: u16,
+    check: &HostCheck,
+    forward_to: Option<u16>,
+) -> Result<russh::client::Handle<VpsClientHandler>, russh::Error> {
+    let config = client_config(&check.known_algorithms());
     let handler = VpsClientHandler {
-        host: host.to_string(),
-        port,
-        policy: host_key_policy(),
+        check: check.clone(),
         forward_to,
         forwarded: Default::default(),
     };
-    let addr = format!("{host}:{port}");
-    russh::client::connect(client_config(), addr.as_str(), handler)
-        .await
-        .map_err(|e| format!("SSH connect to {addr}: {e}"))
+    russh::client::connect(config, (host, port), handler).await
 }
 
 /// Open an SFTP subsystem session on an existing SSH handle.
@@ -731,7 +851,9 @@ impl ServerHandler for SshMcpServer {
              ssh_upload_file/ssh_download_file/ssh_list_files (SFTP), ssh_sync (rsync), \
              vps_system_stats, vps_logs, vps_process, vps_file_read, vps_file_ops, vps_cron, vps_docker, \
              ubuntu_service_control, vps_health_check (one-call structured health battery). \
-             ssh_disconnect closes a connection."
+             ssh_disconnect closes a connection. \
+             Host keys are checked strictly against known_hosts: an unknown or changed key refuses \
+             the connection; ssh_host_key shows, verifies and (with a checked fingerprint) accepts keys."
                 .to_string(),
         )
     }
@@ -806,9 +928,53 @@ pub(crate) mod tests {
         }
     }
 
+    /// Seed of the host key of [`start_server`].
+    pub(crate) const TEST_SEED: u8 = 7;
+
+    /// The public host key of a test server started with `seed`.
+    pub(crate) fn test_host_key(seed: u8) -> russh::keys::PublicKey {
+        PrivateKey::from(Ed25519Keypair::from_seed(&[seed; 32]))
+            .public_key()
+            .clone()
+    }
+
+    /// Global options of every test ssh config: known_hosts files inside
+    /// `dir`, so the user's own files never take part.
+    pub(crate) fn ssh_config_header(dir: &std::path::Path) -> String {
+        format!(
+            "UserKnownHostsFile \"{}\"\nGlobalKnownHostsFile \"{}\"\n",
+            dir.join("user_known_hosts").display(),
+            dir.join("global_known_hosts").display()
+        )
+    }
+
+    /// ssh-mcp's own known_hosts in `dir`, trusting the key of the test
+    /// server on `port` when `trust` is set.
+    pub(crate) fn test_store(dir: &std::path::Path, port: u16, trust: bool) -> known_hosts::Store {
+        let own = dir.join("known_hosts");
+        if trust {
+            known_hosts::append(
+                &own,
+                &format!("[127.0.0.1]:{port}"),
+                &test_host_key(TEST_SEED),
+                false,
+            )
+            .unwrap();
+        }
+        known_hosts::Store {
+            own,
+            legacy: Vec::new(),
+        }
+    }
+
     /// Start the test server; returns its port and counters.
     pub(crate) async fn start_server() -> (u16, Counters) {
-        let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7u8; 32]));
+        start_server_with_key(TEST_SEED).await
+    }
+
+    /// [`start_server`] with the host key from `seed`.
+    pub(crate) async fn start_server_with_key(seed: u8) -> (u16, Counters) {
+        let key = PrivateKey::from(Ed25519Keypair::from_seed(&[seed; 32]));
         let config = Arc::new(russh::server::Config {
             keys: vec![key],
             auth_rejection_time: Duration::from_millis(1),
@@ -859,13 +1025,15 @@ pub(crate) mod tests {
         .unwrap();
         // Our own ssh config keeps the user's ~/.ssh/config out of the test.
         let cfg = dir.join("ssh_config");
-        std::fs::write(&cfg, ssh_config).unwrap();
+        std::fs::write(&cfg, format!("{}{ssh_config}", ssh_config_header(&dir))).unwrap();
         // Password auth comes first in the ladder, so no key file is read.
         std::env::set_var(
             format!("SSH_MCP_{}_PASSWORD", inventory::env_stem(name)),
             "pw",
         );
-        (SshMcpServer::with_paths(inv, Some(cfg)), dir)
+        let mut mcp = SshMcpServer::with_paths(inv, Some(cfg));
+        mcp.known_hosts = test_store(&dir, port, true);
+        (mcp, dir)
     }
 
     #[tokio::test]
@@ -974,7 +1142,10 @@ mod policy_tests {
     //! broker proxy over a Unix socket in a temporary directory (ADR 2.5).
     //! The same cases run on both paths.
 
-    use super::tests::{start_server, Counters};
+    use super::tests::{
+        ssh_config_header, start_server, start_server_with_key, test_host_key, test_store,
+        Counters, TEST_SEED,
+    };
     use super::*;
     use rmcp::model::{CreateElicitationRequestParams, CreateElicitationResult, ElicitationAction};
     use rmcp::service::RunningService;
@@ -1055,6 +1226,12 @@ allow_patterns = ['^ls(']
 
     async fn rig(tag: &str) -> Rig {
         let (port, counters) = start_server().await;
+        rig_with(tag, SERVERS, port, counters, true)
+    }
+
+    /// A rig for `servers` at the test server on `port`. `trust`: the
+    /// server's key is in ssh-mcp's known_hosts.
+    fn rig_with(tag: &str, servers: &str, port: u16, counters: Counters, trust: bool) -> Rig {
         let dir = std::env::temp_dir().join(format!(
             "smt-{tag}-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
@@ -1062,7 +1239,7 @@ allow_patterns = ['^ls(']
         std::fs::create_dir_all(&dir).unwrap();
         let audit = dir.join("audit").join("audit.jsonl");
         let mut text = format!("[audit]\npath = {:?}\n", audit.display().to_string());
-        for block in SERVERS
+        for block in servers
             .split("\n[servers.")
             .filter(|b| !b.trim().is_empty())
         {
@@ -1078,8 +1255,9 @@ allow_patterns = ['^ls(']
         let inv = dir.join("servers.toml");
         std::fs::write(&inv, text).unwrap();
         let cfg = dir.join("ssh_config");
-        std::fs::write(&cfg, "").unwrap();
-        let owner = SshMcpServer::with_paths(inv, Some(cfg));
+        std::fs::write(&cfg, ssh_config_header(&dir)).unwrap();
+        let mut owner = SshMcpServer::with_paths(inv, Some(cfg));
+        owner.known_hosts = test_store(&dir, port, trust);
         Rig {
             dir,
             counters,
@@ -1510,6 +1688,224 @@ allow_patterns = ['^ls(']
         let c = direct(&mut rig, human(None)).await;
         call(&c, "ssh_exec", exec("un", "uptime")).await.unwrap();
         assert!(!rig.audit.exists());
+        std::fs::remove_dir_all(&rig.dir).ok();
+    }
+
+    // ── host keys (ADR section 4) ──
+
+    const HK_SERVERS: &str = r#"
+[servers.un]
+mode = "unrestricted"
+confirm = "never"
+
+[servers.ro]
+mode = "readonly"
+"#;
+
+    fn hk(action: &str, server: &str) -> Value {
+        json!({"action": action, "server": server})
+    }
+
+    #[tokio::test]
+    async fn unknown_host_is_refused_until_accepted_with_its_fingerprint() {
+        let (port, counters) = start_server().await;
+        let mut rig = rig_with("hku", HK_SERVERS, port, counters, false);
+        let own = rig.owner.known_hosts.own.clone();
+        let c = direct(&mut rig, human(None)).await;
+        let fp = known_hosts::fingerprint(&test_host_key(TEST_SEED));
+
+        let e = call(&c, "ssh_exec", exec("un", "uptime"))
+            .await
+            .unwrap_err();
+        assert!(e.contains("is unknown"), "{e}");
+        assert!(e.contains(&fp), "{e}");
+        assert!(e.contains(&format!("[127.0.0.1]:{port}")), "{e}");
+        assert!(e.contains("ssh_host_key"), "{e}");
+        assert_eq!(execs(&rig), 0, "refused before authentication");
+
+        let out = call(&c, "ssh_host_key", hk("show", "un")).await.unwrap();
+        assert!(out.contains(&fp), "{out}");
+        let out = call(&c, "ssh_host_key", hk("verify", "un")).await.unwrap();
+        assert!(out.contains("\"status\": \"unknown\""), "{out}");
+
+        // readonly: accept and remove are refused by the policy.
+        let mut accept_ro = hk("accept", "ro");
+        accept_ro["fingerprint"] = json!(fp);
+        let e = call(&c, "ssh_host_key", accept_ro).await.unwrap_err();
+        assert!(e.starts_with("policy: ro (readonly):"), "{e}");
+        let e = call(&c, "ssh_host_key", hk("remove", "ro"))
+            .await
+            .unwrap_err();
+        assert!(e.contains("readonly"), "{e}");
+
+        // A wrong fingerprint saves nothing.
+        let mut wrong = hk("accept", "un");
+        wrong["fingerprint"] = json!(known_hosts::fingerprint(&test_host_key(8)));
+        let e = call(&c, "ssh_host_key", wrong).await.unwrap_err();
+        assert!(e.contains("fingerprint mismatch"), "{e}");
+        assert!(!own.exists());
+        let e = call(&c, "ssh_host_key", hk("accept", "un"))
+            .await
+            .unwrap_err();
+        assert!(e.contains("`fingerprint` is required"), "{e}");
+
+        // The right fingerprint saves the key; the server then connects.
+        let mut right = hk("accept", "un");
+        right["fingerprint"] = json!(fp.trim_start_matches("SHA256:"));
+        let out = call(&c, "ssh_host_key", right).await.unwrap();
+        assert!(out.contains("\"saved\""), "{out}");
+        let text = std::fs::read_to_string(&own).unwrap();
+        assert!(
+            text.starts_with(&format!("[127.0.0.1]:{port} ssh-ed25519 ")),
+            "{text}"
+        );
+        assert!(call(&c, "ssh_exec", exec("un", "uptime")).await.is_ok());
+        let out = call(&c, "ssh_host_key", hk("verify", "un")).await.unwrap();
+        assert!(out.contains("\"status\": \"known\""), "{out}");
+        let out = call(&c, "ssh_host_key", json!({"action": "list"}))
+            .await
+            .unwrap();
+        assert!(out.contains(&fp), "{out}");
+
+        let out = call(&c, "ssh_host_key", hk("remove", "un")).await.unwrap();
+        assert!(out.contains(&format!("[127.0.0.1]:{port}")), "{out}");
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), "");
+
+        // Calls are audited like any other.
+        let lines = audit_lines(&rig);
+        assert!(lines.iter().any(|l| l["tool"] == "ssh_host_key"
+            && l["action"] == "accept"
+            && l["decision"] == "deny"));
+        std::fs::remove_dir_all(&rig.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn changed_host_key_is_refused() {
+        // The server presents key 8; ssh-mcp's file has key 7 for it.
+        let (port, counters) = start_server_with_key(8).await;
+        let mut rig = rig_with("hkc", HK_SERVERS, port, counters, true);
+        let c = direct(&mut rig, human(None)).await;
+        let new_fp = known_hosts::fingerprint(&test_host_key(8));
+
+        let e = call(&c, "ssh_exec", exec("un", "uptime"))
+            .await
+            .unwrap_err();
+        assert!(e.contains("HOST KEY CHANGED"), "{e}");
+        assert!(e.contains(&new_fp), "{e}");
+        assert!(
+            e.contains(&format!("{}:1", rig.owner.known_hosts.own.display())),
+            "{e}"
+        );
+        assert_eq!(execs(&rig), 0);
+
+        // accept does not replace a key of the same type.
+        let mut accept = hk("accept", "un");
+        accept["fingerprint"] = json!(new_fp);
+        let e = call(&c, "ssh_host_key", accept.clone()).await.unwrap_err();
+        assert!(e.contains("action=\"remove\" first"), "{e}");
+        call(&c, "ssh_host_key", hk("remove", "un")).await.unwrap();
+        call(&c, "ssh_host_key", accept).await.unwrap();
+        assert!(call(&c, "ssh_exec", exec("un", "uptime")).await.is_ok());
+        std::fs::remove_dir_all(&rig.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn changed_key_in_user_known_hosts_cannot_be_accepted() {
+        let (port, counters) = start_server_with_key(8).await;
+        let mut rig = rig_with("hkx", HK_SERVERS, port, counters, false);
+        known_hosts::append(
+            &rig.dir.join("user_known_hosts"),
+            &format!("[127.0.0.1]:{port}"),
+            &test_host_key(TEST_SEED),
+            false,
+        )
+        .unwrap();
+        let c = direct(&mut rig, human(None)).await;
+        let mut accept = hk("accept", "un");
+        accept["fingerprint"] = json!(known_hosts::fingerprint(&test_host_key(8)));
+        let e = call(&c, "ssh_host_key", accept).await.unwrap_err();
+        assert!(e.contains("ssh-keygen -R"), "{e}");
+        assert!(!rig.owner.known_hosts.own.exists());
+        std::fs::remove_dir_all(&rig.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hashed_and_bracketed_names_from_ssh_config_files_are_read() {
+        let (port, counters) = start_server().await;
+        let mut rig = rig_with("hkh", HK_SERVERS, port, counters, false);
+        // UserKnownHostsFile of the test ssh config, hashed as with
+        // HashKnownHosts yes.
+        known_hosts::append(
+            &rig.dir.join("user_known_hosts"),
+            &format!("[127.0.0.1]:{port}"),
+            &test_host_key(TEST_SEED),
+            true,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(rig.dir.join("user_known_hosts")).unwrap();
+        assert!(text.starts_with("|1|"), "{text}");
+        let c = direct(&mut rig, human(None)).await;
+        assert!(call(&c, "ssh_exec", exec("un", "uptime")).await.is_ok());
+        std::fs::remove_dir_all(&rig.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn revoked_key_in_the_global_file_is_refused() {
+        let (port, counters) = start_server().await;
+        let mut rig = rig_with("hkr", HK_SERVERS, port, counters, true);
+        let key = test_host_key(TEST_SEED).to_openssh().unwrap();
+        std::fs::write(
+            rig.dir.join("global_known_hosts"),
+            format!("@revoked\t[127.0.0.1]:*,!other {key}\n"),
+        )
+        .unwrap();
+        let c = direct(&mut rig, human(None)).await;
+        let e = call(&c, "ssh_exec", exec("un", "uptime"))
+            .await
+            .unwrap_err();
+        assert!(e.contains("@revoked"), "{e}");
+        std::fs::remove_dir_all(&rig.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn accept_new_learns_a_new_host_and_refuses_a_changed_one() {
+        let servers = "\n[servers.an]\nmode = \"unrestricted\"\nhost_key = \"accept-new\"\n";
+        let (port, counters) = start_server().await;
+        let mut rig = rig_with("hkn", servers, port, counters, false);
+        let c = direct(&mut rig, human(None)).await;
+        assert!(call(&c, "ssh_exec", exec("an", "uptime")).await.is_ok());
+        let text = std::fs::read_to_string(&rig.owner.known_hosts.own).unwrap();
+        assert!(text.contains(&format!("[127.0.0.1]:{port}")), "{text}");
+        let lines = audit_lines(&rig);
+        assert!(lines
+            .iter()
+            .any(|l| l["phase"] == "host_key" && l["event"] == "learned"));
+        std::fs::remove_dir_all(&rig.dir).ok();
+
+        let (port, counters) = start_server_with_key(8).await;
+        let mut rig = rig_with("hkn2", servers, port, counters, true);
+        let c = direct(&mut rig, human(None)).await;
+        let e = call(&c, "ssh_exec", exec("an", "uptime"))
+            .await
+            .unwrap_err();
+        assert!(e.contains("HOST KEY CHANGED"), "{e}");
+        std::fs::remove_dir_all(&rig.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn accept_any_connects_and_is_audited() {
+        let servers = "\n[servers.aa]\nmode = \"unrestricted\"\nhost_key = \"accept-any\"\n";
+        let (port, counters) = start_server_with_key(8).await;
+        let mut rig = rig_with("hka", servers, port, counters, true);
+        let c = direct(&mut rig, human(None)).await;
+        assert!(call(&c, "ssh_exec", exec("aa", "uptime")).await.is_ok());
+        let lines = audit_lines(&rig);
+        let l = lines
+            .iter()
+            .find(|l| l["phase"] == "host_key")
+            .expect("host_key line");
+        assert_eq!(l["event"], "unchecked");
+        assert_eq!(l["status"], "changed");
         std::fs::remove_dir_all(&rig.dir).ok();
     }
 }

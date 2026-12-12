@@ -50,6 +50,9 @@ pub struct Plan {
     /// The final command line sent to the server. For R tools that run
     /// several commands, a short description of the call.
     pub command: String,
+    /// An L call that changes the owner's trust state: `ssh_host_key
+    /// accept|remove` (ADR 2.3, 4.5).
+    pub local_write: bool,
 }
 
 impl Plan {
@@ -58,6 +61,15 @@ impl Plan {
             class,
             action: action.map(str::to_string),
             command: command.into(),
+            local_write: false,
+        }
+    }
+
+    /// An L call that writes ssh-mcp's known_hosts.
+    pub fn local_write(action: &str, command: impl Into<String>) -> Self {
+        Self {
+            local_write: true,
+            ..Self::new(Class::L, Some(action), command)
         }
     }
 }
@@ -89,6 +101,22 @@ const SUBSTITUTIONS: [&str; 4] = ["$(", "`", "<(", ">("];
 
 /// Decide on one planned call (ADR 2.2).
 pub fn decide(s: &Settings, plan: &Plan) -> Decision {
+    if plan.local_write {
+        // ADR 2.3: refused in readonly, asked in restricted, asked in
+        // unrestricted unless confirm=never. Patterns do not apply.
+        return match (s.mode, s.confirm) {
+            (Mode::Readonly, _) => {
+                Decision::Deny("изменение known_hosts запрещено в readonly".into())
+            }
+            (Mode::Unrestricted, Confirm::Never) => Decision::Allow("confirm=never".into()),
+            (Mode::Unrestricted, Confirm::Writes) => {
+                Decision::Ask("изменение known_hosts, confirm=writes".into())
+            }
+            (Mode::Restricted, _) => {
+                Decision::Ask("изменение known_hosts в restricted подтверждается всегда".into())
+            }
+        };
+    }
     if matches!(plan.class, Class::R | Class::L) {
         return Decision::Allow("чтение".into());
     }
@@ -501,6 +529,26 @@ mod tests {
     }
     fn is_ask(d: &Decision) -> bool {
         matches!(d, Decision::Ask(_))
+    }
+
+    #[test]
+    fn host_key_writes_follow_mode_and_confirm() {
+        let accept = Plan::local_write("accept", "ssh_host_key accept SHA256:x");
+        let ro = settings(Mode::Readonly, Confirm::Never, &[], &[]);
+        assert!(is_deny(&decide(&ro, &accept)));
+        assert!(is_allow(&decide(
+            &ro,
+            &Plan::new(Class::L, Some("show"), "x")
+        )));
+        let un = settings(Mode::Unrestricted, Confirm::Never, &[], &[".*"]);
+        assert!(
+            is_allow(&decide(&un, &accept)),
+            "deny_patterns do not apply"
+        );
+        let uw = settings(Mode::Unrestricted, Confirm::Writes, &[".*"], &[]);
+        assert!(is_ask(&decide(&uw, &accept)));
+        let rs = settings(Mode::Restricted, Confirm::Never, &[".*"], &[]);
+        assert!(is_ask(&decide(&rs, &accept)));
     }
 
     // ── unrestricted ──

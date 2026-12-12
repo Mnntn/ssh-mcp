@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::inventory::{self, LoadState, Server, ADHOC_PREFIX};
+use crate::inventory::{self, HostKeyMode, LoadState, Server, ADHOC_PREFIX};
 use crate::policy::{shell_quote, Class, Plan};
 use crate::server::{open_session, Endpoint, SshMcpServer};
 use crate::ssh_config::{self, Credentials};
@@ -316,7 +316,10 @@ impl SshMcpServer {
         }
         identity_files.extend(defaults.identity_files);
 
-        let mut session = open_session(&host, port, None)
+        // ADR 4.4: one-off connections are always strict.
+        let check = self.host_check(&host, port, &defaults.known_hosts, HostKeyMode::Strict);
+        let hint = crate::server::ssh_hint(&host, port);
+        let mut session = open_session(&host, port, &check, None, &hint, None)
             .await
             .map_err(internal_err)?;
 

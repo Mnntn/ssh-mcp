@@ -6,6 +6,7 @@ mod audit;
 mod broker;
 mod confirm;
 mod inventory;
+mod known_hosts;
 mod policy;
 mod server;
 mod ssh_config;
