@@ -12,13 +12,33 @@
 - SSH-туннели local, remote и SOCKS5 (раздел «Туннели» ниже);
 - строгая проверка host key по умолчанию и инструмент `ssh_host_key` (раздел «Host key» ниже).
 
-Что ещё планируем (план в issues репозитория):
-
-- переносим из mcp-ssh-manager группы серверов, сессии с состоянием и Postgres.
-
-Замер 11.12.2026 на macOS arm64: процесс-владелец с открытым соединением занимает 10,7 МБ RSS, прокси брокера 9,6 МБ. Node-версия mcp-ssh-manager 3.7.0 на той же работе заняла 93,2 МБ.
+Цели форка выполнены, кроме Postgres (#25, отдельный PR): изменения вошли в PR #27–#37.
 
 Папка `reference/mcp-ssh-manager-3.7.0/` содержит исходник mcp-ssh-manager (MIT). По нему мы переносим недостающие инструменты.
+
+## Память
+
+Замеры на macOS arm64, RSS.
+
+| Процесс | Нагрузка | 11.12.2026 | 12.12.2026, release-сборка |
+| --- | --- | --- | --- |
+| ssh-mcp, владелец | без соединений | — | 9,0 МБ |
+| ssh-mcp, владелец | одно открытое соединение | 10,7 МБ | — |
+| ssh-mcp, владелец | 6 SSH-соединений, одна shell-сессия и SFTP | — | 14,1 МБ |
+| ssh-mcp, прокси брокера | второй процесс | 9,6 МБ | 9,6 МБ |
+| mcp-ssh-manager 3.7.0 (Node) | без соединений | — | 89,0 МБ |
+| mcp-ssh-manager 3.7.0 (Node) | одно соединение | 93,2 МБ | 93,2 МБ |
+
+## Переход с mcp-ssh-manager
+
+1. Перенесите серверы из `~/.ssh-manager/.env` в `~/.config/ssh-mcp/servers.toml` (раздел «Инвентарь серверов» ниже). Пароли не переносите: инвентарь их не принимает.
+2. Сравните ключи серверов с `known_hosts`, например действием `verify` инструмента `ssh_host_key`. mcp-ssh-manager ключи не проверял, поэтому строгая проверка может найти сменившиеся ключи.
+3. Зарегистрируйте ssh-mcp как MCP-сервер (раздел «Register with an MCP client» ниже). Удалите mcp-ssh-manager из настроек клиентов.
+4. В Claude Code запретите прямой вызов SSH из shell, чтобы агент не обходил политику и журнал. Добавьте в `settings.json`:
+
+```json
+{"permissions": {"deny": ["Bash(ssh:*)", "Bash(scp:*)", "Bash(rsync:*)"]}}
+```
 
 ## Инвентарь серверов
 
@@ -52,6 +72,7 @@ deny_patterns = [
   '(?i)\bdrop\s+(database|schema)\b',             # DROP DATABASE
   '(^|[\s;&|])(shutdown|reboot|poweroff|halt)(\s|$)',
   '\bkubectl\s+delete\s+(ns|namespace|pv|pvc)\b',
+  '^tunnel remote 0\.0\.0\.0',                    # не открывать порт на сервере наружу
 ]
 
 [servers.vault-1]
@@ -294,7 +315,8 @@ SFTP. Optional trust-on-first-use host-key checking is available. A broker (Wind
 named pipe / Unix domain socket) lets multiple MCP clients share one set of live
 connections.
 
-Built on the `rmcp` MCP SDK. SSH is pure Rust via `russh` (no OpenSSL/C dependency).
+Built on the `rmcp` MCP SDK. SSH is pure Rust via `russh`. OpenSSL is not needed, but
+the build needs a C compiler, because `ring` compiles C code.
 
 **Download:** prebuilt binaries for Linux, macOS, and Windows are on the
 [Releases page](https://github.com/Mnntn/ssh-mcp/releases) — no Rust
