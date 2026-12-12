@@ -16,16 +16,17 @@ Linux server.
 
 ## Inputs
 
-- A reachable server (host + credentials). If an `ssh_connect` connection is already open,
-  reuse its `connectionId`; otherwise connect first (prefer key auth).
+- A server name from `ssh_list_servers`. For a host that is not configured, `ssh_connect`
+  returns an `adhoc-` ID to pass as `server` (prefer key auth).
 - Optional: a prior report in `reports/` for the same host → the run becomes a **re-check**
   with a delta.
 
 ## Procedure
 
-1. **Connect** (read-only intent). `ssh_connect` → `connectionId`.
+1. **Pick the target.** Call `ssh_list_servers` and pass the name as `server`; the
+   connection opens on first use.
 2. **Collect** the standard battery in one call:
-   `vps_health_check { connectionId, domains?: [...] }` → structured JSON for the four
+   `vps_health_check { server, domains?: [...] }` → structured JSON for the four
    categories (system, security, ssl_web, maintenance). If `vps_health_check` is
    unavailable, run the equivalent commands from `rubric.md` over `ssh_exec`.
 3. **Score** strictly per `rubric.md`: derive findings (with stable kebab-case ids),

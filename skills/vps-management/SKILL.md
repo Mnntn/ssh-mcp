@@ -6,7 +6,7 @@ description: Use when administering a Linux/Ubuntu VPS or server over the ssh-mc
 # VPS / Server Management
 
 The playbook for driving the **ssh-mcp** server's tools to administer
-Linux/Ubuntu hosts. Connect with **`ssh_connect`** (returns a `connectionId`) and
+Linux/Ubuntu hosts. Call **`ssh_list_servers`** and pass the server name as `server`;
 run commands with **`ssh_exec`**, which captures **exit code, stdout, and stderr** —
 use the exit code to decide success, never guess from text.
 
@@ -22,10 +22,12 @@ Before any change to a production service or config:
 ## Connecting & running commands
 
 ```
-ssh_connect { host, username, password | privateKeyPath }      -> { connectionId }
-ssh_exec    { connectionId, command, cwd?, timeout? }            -> exit_code / stdout / stderr
+ssh_list_servers {}                                -> server names
+ssh_exec         { server, command, cwd?, timeout? } -> exit_code / stdout / stderr
 ```
 
+- The connection opens on first use. `ssh_connect` is only for a one-off host that is not
+  configured; it returns an `adhoc-` ID to pass as `server`.
 - Check `exit_code == 0` for success. A non-zero code with empty stderr still failed.
 - Long operations (package upgrades, backups, `docker pull`) need a larger `timeout`.
 - Prefer the dedicated tools below over raw `ssh_exec` when one fits — they encode
@@ -58,7 +60,7 @@ For a full read-only assessment + HTML report, use the **`vps-health-report`** s
 one call returns structured JSON across system, security, SSL/web, and maintenance:
 
 ```
-vps_health_check { connectionId, domains?: ["orchis.ai", ...] }
+vps_health_check { server, domains?: ["orchis.ai", ...] }
 ```
 
 ## Standard workflows
@@ -69,7 +71,7 @@ Run these the same way every time so results are predictable and safe.
 1. **Snapshot:** record state to compare against — `vps_system_stats`, `ubuntu_service_control status` for key units, and the running kernel (`ssh_exec uname -r`).
 2. **Update:** `ssh_exec` `apt-get update && apt-get -y upgrade` with a larger `timeout`. For very long upgrades use the long-op pattern below instead.
 3. **Reboot:** `ssh_exec` a detached reboot so the call returns cleanly — `nohup bash -c 'sleep 2; systemctl reboot' >/dev/null 2>&1 &`.
-4. **Wait + reconnect:** the SSH connection drops. Wait ~60–90s, then `ssh_connect` again, retrying with backoff until it answers.
+4. **Wait + reconnect:** the SSH connection drops. Wait ~60–90s, then call `ssh_exec` with the same `server`, retrying with backoff until it answers (ssh-mcp reconnects by itself; for an `adhoc-` host call `ssh_connect` again).
 5. **Verify:** new kernel (`uname -r`), `reboot-required` cleared, all services `is-active`, sites returning expected HTTP codes. A `vps_health_check` here is the cleanest confirmation.
 
 ### Service recovery
@@ -85,7 +87,7 @@ ssh_exec: grep -c "\[\[DONE" /root/op.log; tail -3 /root/op.log
 ```
 
 ### Usage notes
-- **Sequence dependent calls.** Tool calls execute concurrently; let `ssh_connect` (or any prerequisite) fully return before issuing calls that depend on it, or they'll race the not-yet-ready connection.
+- **Sequence dependent calls.** Tool calls execute concurrently; let any prerequisite fully return before issuing calls that depend on it.
 - **Secrets discipline.** Prefer key auth; never put a password in `ssh_exec` output; pass DB passwords via env, not on the command line. Don't echo secrets into reports.
 
 ## Quick troubleshooting
