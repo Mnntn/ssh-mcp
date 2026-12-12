@@ -1131,6 +1131,7 @@ pub(crate) mod tests {
     }
 
     /// A test server that runs each command with the system `bash -c`.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) async fn start_shell_server() -> (u16, Counters) {
         start(TEST_SEED, true).await
     }

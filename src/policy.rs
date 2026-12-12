@@ -913,7 +913,8 @@ mod tests {
     /// stop the examples while ordinary work runs without a question.
     #[test]
     fn readme_prod_example() {
-        let readme = include_str!("../README.md");
+        // git may check README out with CRLF on Windows.
+        let readme = include_str!("../README.md").replace("\r\n", "\n");
         let start = readme.find("```toml\n").unwrap() + 8;
         let end = start + readme[start..].find("```").unwrap();
         let inv =
