@@ -1,3 +1,4 @@
+pub mod db_tools;
 pub mod extras_tools;
 pub mod file_tools;
 pub mod group_tools;
@@ -13,6 +14,7 @@ pub mod tunnel_tools;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
+use crate::inventory::LoadState;
 use crate::policy::{Class, Plan};
 
 /// A tool call as the policy sees it: the server it goes to (none for local
@@ -30,8 +32,14 @@ fn parse<T: DeserializeOwned>(args: &Map<String, Value>) -> Result<T, String> {
 
 /// Plan one `tools/call` (ADR 2.1). The tools call the same plan functions,
 /// so the checked command is the command that runs. An unknown tool is an
-/// error: a tool without a plan must not run unchecked.
-pub(crate) fn plan_call(name: &str, args: &Map<String, Value>) -> Result<Planned, String> {
+/// error: a tool without a plan must not run unchecked. `state` gives the
+/// db_* tools the server's Postgres settings.
+pub(crate) fn plan_call(
+    name: &str,
+    args: &Map<String, Value>,
+    state: &LoadState,
+) -> Result<Planned, String> {
+    use db_tools::*;
     use extras_tools::*;
     use file_tools::*;
     use health_tools::*;
@@ -53,6 +61,16 @@ pub(crate) fn plan_call(name: &str, args: &Map<String, Value>) -> Result<Planned
             Planned {
                 server: Some(p.server.clone()),
                 plan: $plan(&p)?,
+            }
+        }};
+    }
+    macro_rules! db {
+        ($ty:ty, $plan:expr) => {{
+            let p: $ty = parse(args)?;
+            let t = pg_target(&p.server, state)?;
+            Planned {
+                server: Some(p.server.clone()),
+                plan: $plan(&p, &t)?,
             }
         }};
     }
@@ -100,6 +118,9 @@ pub(crate) fn plan_call(name: &str, args: &Map<String, Value>) -> Result<Planned
                 plan: plan_session_send(&p),
             }
         }
+        "db_list" => db!(DbListParams, plan_db_list),
+        "db_query" => db!(DbQueryParams, plan_db_query),
+        "db_dump" => db!(DbDumpParams, plan_db_dump),
         "ssh_session_list" => local("ssh_session_list"),
         "ssh_session_close" => local("ssh_session_close"),
         other => return Err(format!("unknown tool '{other}'")),
