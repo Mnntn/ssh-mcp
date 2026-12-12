@@ -98,10 +98,8 @@ fn paths(p: &SshSyncParams) -> Result<Paths<'_>, String> {
     };
     // The owner process has its own working directory, so a relative local
     // path would point somewhere the agent does not expect.
-    if !(paths.local == "~"
-        || paths.local.starts_with("~/")
-        || Path::new(paths.local).is_absolute())
-    {
+    // `has_root`, not `is_absolute`: on Windows `/cygdrive/c/x` has no drive.
+    if !(paths.local == "~" || paths.local.starts_with("~/") || Path::new(paths.local).has_root()) {
         return Err("the local path must be absolute or start with ~/".into());
     }
     Ok(paths)
