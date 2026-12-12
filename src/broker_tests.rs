@@ -209,10 +209,10 @@ async fn proxy_takes_over_when_the_owner_exits() {
     // registry.
     let sessions = call(&client, "ssh_session_list", json!({})).await.unwrap();
     assert_eq!(serde_json::from_str::<Value>(&sessions).unwrap(), json!([]));
-    let gone = call(&client, "ssh_session_close", json!({"session_id": "nope"}))
+    let gone = call(&client, "ssh_session_close", json!({"sessionId": "nope"}))
         .await
         .unwrap_err();
-    assert!(gone.contains("nope"), "{gone}");
+    assert!(gone.contains("no session 'nope'"), "{gone}");
 
     // B checks the policy itself, through guarded_call, and audits it.
     let denied = call(
