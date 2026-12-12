@@ -330,6 +330,7 @@ async fn closed_soon(handle: &Handle<VpsClientHandler>) -> bool {
 pub async fn exec_command(
     handle: &mut Handle<VpsClientHandler>,
     command: &str,
+    input: Option<&[u8]>,
     timeout_ms: u64,
 ) -> Result<(i32, String, String), ExecError> {
     let mut channel = handle
@@ -342,6 +343,14 @@ pub async fn exec_command(
         } else {
             ExecError::Failed(format!("exec request failed: {e}"))
         });
+    }
+    // Standard input, then EOF. The command was sent, so a failure here is
+    // never retried.
+    if let Some(input) = input {
+        if let Err(e) = channel.data(input).await {
+            return Err(ExecError::Failed(format!("cannot send stdin: {e}")));
+        }
+        let _ = channel.eof().await;
     }
 
     let mut stdout = String::new();

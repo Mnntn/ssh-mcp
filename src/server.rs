@@ -80,6 +80,7 @@ impl SshMcpServer {
             + Self::group_tool_router()
             + Self::host_key_tool_router()
             + Self::session_tool_router()
+            + Self::db_tool_router()
     }
 
     /// Build an Owner server with fresh local state.
@@ -375,12 +376,24 @@ impl SshMcpServer {
         command: &str,
         timeout_ms: u64,
     ) -> Result<(i32, String, String), ErrorData> {
+        self.exec_input(server, command, None, timeout_ms).await
+    }
+
+    /// [`Self::exec`] that writes `input` to the command's stdin, then EOF.
+    /// For secrets that must stay out of the command line.
+    pub(crate) async fn exec_input(
+        &self,
+        server: &str,
+        command: &str,
+        input: Option<&[u8]>,
+        timeout_ms: u64,
+    ) -> Result<(i32, String, String), ErrorData> {
         let target = self.resolve(server).await?;
         let key = target_key(&target);
         let mut retried = false;
         loop {
             let (conn, mut guard) = self.checked_connection(&target).await?;
-            match exec_command(&mut guard.handle, command, timeout_ms).await {
+            match exec_command(&mut guard.handle, command, input, timeout_ms).await {
                 Ok(out) => {
                     let _ = LAST_EXIT.try_with(|c| c.set(Some(out.0)));
                     return Ok(out);
@@ -562,7 +575,8 @@ impl SshMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let args = request.arguments.clone().unwrap_or_default();
-        let planned = crate::tools::plan_call(&request.name, &args).map_err(invalid_err)?;
+        let planned = crate::tools::plan_call(&request.name, &args, &self.inventory.current())
+            .map_err(invalid_err)?;
         let Some(server) = planned.server else {
             // Local tools do not reach a server. `ssh_execute_group` checks
             // each of its servers itself.
@@ -932,6 +946,9 @@ pub(crate) mod tests {
         pub(crate) conns: Arc<AtomicUsize>,
         pub(crate) execs: Arc<AtomicUsize>,
         pub(crate) handles: Arc<std::sync::Mutex<Vec<russh::server::Handle>>>,
+        /// Run every exec request with the system `bash -c`, stdin from
+        /// the channel, instead of echoing it (see [`start_shell_server`]).
+        pub(crate) run: bool,
     }
 
     struct TestHandler {
@@ -973,8 +990,9 @@ pub(crate) mod tests {
         ) -> Result<(), Self::Error> {
             self.c.execs.fetch_add(1, Ordering::SeqCst);
             session.channel_success(channel)?;
-            if data == b"bash" {
-                let stdin = spawn_bash(channel, session.handle());
+            if data == b"bash" || self.c.run {
+                let command = (data != b"bash").then(|| String::from_utf8_lossy(data).to_string());
+                let stdin = spawn_bash(channel, session.handle(), command);
                 self.shells.insert(channel, stdin);
                 return Ok(());
             }
@@ -1001,6 +1019,16 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        /// EOF from the client ends the stdin of its `bash`.
+        async fn channel_eof(
+            &mut self,
+            channel: ChannelId,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.shells.remove(&channel);
+            Ok(())
+        }
+
         /// The client closed the channel: end of stdin ends its `bash`.
         async fn channel_close(
             &mut self,
@@ -1012,10 +1040,19 @@ pub(crate) mod tests {
         }
     }
 
-    /// The system `bash`, wired to one channel of the test server.
-    fn spawn_bash(id: ChannelId, handle: russh::server::Handle) -> tokio::process::ChildStdin {
+    /// The system `bash`, wired to one channel of the test server; with
+    /// `command`, `bash -c <command>`.
+    fn spawn_bash(
+        id: ChannelId,
+        handle: russh::server::Handle,
+        command: Option<String>,
+    ) -> tokio::process::ChildStdin {
         use std::process::Stdio;
-        let mut child = tokio::process::Command::new("bash")
+        let mut cmd = tokio::process::Command::new("bash");
+        if let Some(c) = command {
+            cmd.arg("-c").arg(c);
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1093,8 +1130,17 @@ pub(crate) mod tests {
         start_server_with_key(TEST_SEED).await
     }
 
+    /// A test server that runs each command with the system `bash -c`.
+    pub(crate) async fn start_shell_server() -> (u16, Counters) {
+        start(TEST_SEED, true).await
+    }
+
     /// [`start_server`] with the host key from `seed`.
     pub(crate) async fn start_server_with_key(seed: u8) -> (u16, Counters) {
+        start(seed, false).await
+    }
+
+    async fn start(seed: u8, run: bool) -> (u16, Counters) {
         let key = PrivateKey::from(Ed25519Keypair::from_seed(&[seed; 32]));
         let config = Arc::new(russh::server::Config {
             keys: vec![key],
@@ -1104,7 +1150,10 @@ pub(crate) mod tests {
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let c = Counters::default();
+        let c = Counters {
+            run,
+            ..Default::default()
+        };
         let counters = c.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -2032,6 +2081,299 @@ mode = "readonly"
             .expect("host_key line");
         assert_eq!(l["event"], "unchecked");
         assert_eq!(l["status"], "changed");
+        std::fs::remove_dir_all(&rig.dir).ok();
+    }
+
+    // ── Postgres (issue #25) ──
+
+    /// A throwaway Postgres in a temporary directory, with password auth.
+    struct TestPg {
+        dir: PathBuf,
+        bin: PathBuf,
+    }
+
+    const PG_PASSWORD: &str = "s3cret-pg-pw";
+
+    impl TestPg {
+        /// `None` when `initdb` is not installed.
+        fn start() -> Option<Self> {
+            let bin = pg_bin()?;
+            // A short path: a Unix socket path is limited to ~100 bytes.
+            let dir = PathBuf::from(format!(
+                "/tmp/smpg-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("pw"), PG_PASSWORD).unwrap();
+            let run = |cmd: &str, args: &[&str]| {
+                let out = std::process::Command::new(bin.join(cmd))
+                    .args(args)
+                    .env("PGPASSWORD", PG_PASSWORD)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{cmd} {args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            let data = dir.join("data");
+            let (d, sock) = (data.to_str().unwrap(), dir.to_str().unwrap());
+            let pwfile = format!("--pwfile={}", dir.join("pw").display());
+            run(
+                "initdb",
+                &[
+                    "-D",
+                    d,
+                    "-U",
+                    "postgres",
+                    "-A",
+                    "scram-sha-256",
+                    &pwfile,
+                    "--no-locale",
+                    "-E",
+                    "UTF8",
+                ],
+            );
+            let opts = format!("-k {sock} -c listen_addresses='' -p 5432");
+            let log = dir.join("log");
+            run(
+                "pg_ctl",
+                &[
+                    "-D",
+                    d,
+                    "-o",
+                    &opts,
+                    "-l",
+                    log.to_str().unwrap(),
+                    "-w",
+                    "start",
+                ],
+            );
+            let pg = TestPg {
+                dir: dir.clone(),
+                bin: bin.clone(),
+            };
+            let psql = |db: &str, sql: &str| {
+                run(
+                    "psql",
+                    &[
+                        "-X",
+                        "-q",
+                        "-v",
+                        "ON_ERROR_STOP=1",
+                        "-h",
+                        sock,
+                        "-U",
+                        "postgres",
+                        "-d",
+                        db,
+                        "-c",
+                        sql,
+                    ],
+                );
+            };
+            psql("postgres", "CREATE DATABASE app");
+            psql(
+                "app",
+                "CREATE TABLE items (id int, name text, updated_at timestamptz DEFAULT now());
+                 INSERT INTO items (id, name) VALUES (1, 'one'), (2, 'two, \"2\"'), (3, 'three');
+                 CREATE TABLE secret_table (x int);
+                 CREATE FUNCTION bump() RETURNS int LANGUAGE sql
+                   AS 'INSERT INTO items (id, name) VALUES (99, ''x'') RETURNING 1';",
+            );
+            Some(pg)
+        }
+    }
+
+    impl Drop for TestPg {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new(self.bin.join("pg_ctl"))
+                .args([
+                    "-D",
+                    self.dir.join("data").to_str().unwrap(),
+                    "-m",
+                    "immediate",
+                    "stop",
+                ])
+                .output();
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    /// Directory of `initdb`: PATH, Homebrew, Debian/Ubuntu.
+    fn pg_bin() -> Option<PathBuf> {
+        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        dirs.push("/opt/homebrew/bin".into());
+        dirs.push("/usr/local/bin".into());
+        if let Ok(rd) = std::fs::read_dir("/usr/lib/postgresql") {
+            dirs.extend(rd.flatten().map(|e| e.path().join("bin")));
+        }
+        dirs.into_iter().find(|d| d.join("initdb").is_file())
+    }
+
+    #[tokio::test]
+    async fn postgres_list_query_and_dump() {
+        let Some(pg) = TestPg::start() else {
+            eprintln!("SKIP postgres_list_query_and_dump: initdb is not installed");
+            return;
+        };
+        // A fake `kubectl` that runs the command after `--` in place, and
+        // names one pod for `get pod`.
+        let fake = pg.dir.join("bin");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(
+            fake.join("kubectl"),
+            "#!/bin/sh\ncase \" $* \" in *' get pod '*) echo pod/pg-0; exit 0;; esac\n\
+             while [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(fake.join("kubectl"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        // `bash -c` of the test server finds psql and kubectl on PATH. The
+        // fake is in a per-test directory, so it shadows nothing else.
+        let path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var(
+            "PATH",
+            format!("{}:{}:{path}", fake.display(), pg.bin.display()),
+        );
+        let (port, counters) = super::tests::start_shell_server().await;
+        let sock = pg.dir.display().to_string();
+        let servers = format!(
+            r#"
+[servers.pgr]
+mode = "readonly"
+deny_patterns = ['(?i)secret_table']
+postgres = {{ host = "{sock}", port = 5432, user = "postgres", database = "app" }}
+
+[servers.pgw]
+mode = "unrestricted"
+confirm = "never"
+postgres = {{ host = "{sock}", user = "postgres", database = "app", port = 5432 }}
+
+[servers.pgk]
+mode = "readonly"
+postgres = {{ exec = "kubectl", namespace = "db", selector = "app=pg", container = "pg", host = "{sock}", port = 5432, user = "postgres", database = "app" }}
+
+[servers.nopg]
+mode = "unrestricted"
+"#
+        );
+        let mut rig = rig_with("pg", &servers, port, counters, true);
+        for s in ["PGR", "PGW", "PGK"] {
+            std::env::set_var(format!("SSH_MCP_{s}_PG_PASSWORD"), PG_PASSWORD);
+        }
+        let c = direct(&mut rig, human(None)).await;
+
+        // db_list: databases, then tables.
+        let dbs = call(&c, "db_list", json!({"server": "pgr"})).await.unwrap();
+        assert!(dbs.lines().any(|l| l == "app"), "{dbs}");
+        let tables = call(&c, "db_list", json!({"server": "pgr", "database": "app"}))
+            .await
+            .unwrap();
+        assert!(tables.lines().any(|l| l == "public.items"), "{tables}");
+
+        // The same through `kubectl exec`, password piped into the pod.
+        let out = call(
+            &c,
+            "db_query",
+            json!({"server": "pgk", "query": "SELECT name FROM items WHERE id = 1"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, "name\none\n(1 rows)");
+
+        // db_query: CSV with a row count; the limit cuts.
+        let q = |query: &str, limit: Option<u32>| {
+            let mut a = json!({"server": "pgr", "query": query});
+            if let Some(l) = limit {
+                a["limit"] = json!(l);
+            }
+            a
+        };
+        let out = call(
+            &c,
+            "db_query",
+            q("SELECT id, name FROM items ORDER BY id", None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out, "id,name\n1,one\n2,\"two, \"\"2\"\"\"\n3,three\n(3 rows)",
+            "{out}"
+        );
+        let out = call(
+            &c,
+            "db_query",
+            q("SELECT id FROM items ORDER BY id;", Some(2)),
+        )
+        .await
+        .unwrap();
+        assert!(out.starts_with("id\n1\n2\n("), "{out}");
+        assert!(out.contains("2 rows shown"), "{out}");
+
+        // The check refuses before anything runs.
+        let before = execs(&rig);
+        let e = call(&c, "db_query", q("SELECT 1; DELETE FROM items", None))
+            .await
+            .unwrap_err();
+        assert!(e.contains("one statement"), "{e}");
+        // deny_patterns see the SQL even for an R call.
+        let e = call(&c, "db_query", q("SELECT * FROM secret_table", None))
+            .await
+            .unwrap_err();
+        assert!(e.contains("deny_patterns"), "{e}");
+        // db_dump is W: refused in readonly.
+        let dump = |server: &str, file: &std::path::Path| json!({"server": server, "outputPath": file.display().to_string()});
+        let file = pg.dir.join("app.dump");
+        let e = call(&c, "db_dump", dump("pgr", &file)).await.unwrap_err();
+        assert!(e.contains("readonly"), "{e}");
+        // No postgres table: a clear refusal.
+        let e = call(&c, "db_list", json!({"server": "nopg"}))
+            .await
+            .unwrap_err();
+        assert!(e.contains("[servers.nopg.postgres]"), "{e}");
+        assert_eq!(execs(&rig), before);
+
+        // READ ONLY is the second line: a function that writes passes the
+        // word check and is stopped by Postgres.
+        let e = call(&c, "db_query", q("SELECT bump()", None))
+            .await
+            .unwrap_err();
+        assert!(e.contains("read-only transaction"), "{e}");
+        let out = call(&c, "db_query", q("SELECT count(*) AS n FROM items", None))
+            .await
+            .unwrap();
+        assert!(out.starts_with("n\n3\n"), "{out}");
+
+        // db_dump writes a new file and never overwrites it.
+        let out = call(&c, "db_dump", dump("pgw", &file)).await.unwrap();
+        assert!(out.contains("app.dump"), "{out}");
+        assert!(std::fs::metadata(&file).unwrap().len() > 0);
+        let e = call(&c, "db_dump", dump("pgw", &file)).await.unwrap_err();
+        assert!(e.contains("exit_code"), "{e}");
+
+        // The password reaches Postgres (scram auth passed) but not the
+        // audit log.
+        let audit = std::fs::read_to_string(&rig.audit).unwrap();
+        assert!(!audit.contains(PG_PASSWORD), "{audit}");
+        assert!(audit.contains("IFS= read -r PGPASSWORD"), "{audit}");
+        let lines = audit_lines(&rig);
+        assert!(lines
+            .iter()
+            .any(|l| l["tool"] == "db_query" && l["class"] == "R" && l["decision"] == "allow"));
+
+        // Without the password the same call fails to authenticate.
+        std::env::remove_var("SSH_MCP_PGR_PG_PASSWORD");
+        let e = call(&c, "db_list", json!({"server": "pgr"}))
+            .await
+            .unwrap_err();
+        assert!(e.contains("password"), "{e}");
         std::fs::remove_dir_all(&rig.dir).ok();
     }
 }

@@ -99,6 +99,8 @@ host_key = "accept-new"
 | `audit` | bool | из `[defaults]` | Писать ли журнал аудита |
 | `host_key` | `strict` / `accept-new` / `accept-any` | `strict` | Раздел 4 |
 
+Таблица `[servers.<имя>.postgres]` (#25) задаёт доступ инструментов `db_*` к Postgres. Поля: `exec` (`host` или `kubectl`), `user`, `database`, `host`, `port`, `sudo`, а для `kubectl` ещё `namespace`, `pod` или `selector`, `container`, `kubeconfig`. Пароля в файле нет. Он берётся из `SSH_MCP_<ИМЯ>_PG_PASSWORD` и идёт в stdin команды, которая читает его в `PGPASSWORD`. Без переменной `psql` входит по peer или trust. Поле `pod` вместе с `selector` или поля `kubectl` при `exec = "host"` делают сервер ошибочным. Подробно в README, раздел «Postgres».
+
 Правила загрузки:
 
 - Неизвестное поле, неизвестный режим или неверный regex делают сервер ошибочным. Вызовы к нему получают отказ с причиной. Остальные серверы работают.
@@ -223,6 +225,16 @@ host_key = "accept-new"
 | `vps_health_check` | — | R | да | да | да |
 | `ubuntu_service_control` | `status`, `is-active`, `is-enabled`, `logs` | R | да | да | да |
 | `ubuntu_service_control` | `start`, `stop`, `restart`, `reload`, `enable`, `disable` | W | отказ | allow/deny | вопрос |
+
+Инструменты Postgres (#25):
+
+| Инструмент | Действие | Класс | `readonly` | `restricted` | `unrestricted` |
+| --- | --- | --- | --- | --- | --- |
+| `db_list` | — | R | да, кроме deny | да, кроме deny | да, кроме deny |
+| `db_query` | — | R | да, кроме deny | да, кроме deny | да, кроме deny |
+| `db_dump` | — | W | отказ | allow/deny | вопрос |
+
+`db_list` и `db_query` — R, но их команда содержит SQL. Поэтому для них `deny_patterns` проверяются во всех режимах, как для C. Так владелец может запретить, например, чтение таблицы с секретами. Первая защита `db_query` — проверка SELECT, вторая — `BEGIN READ ONLY`.
 
 Неизвестное действие получает отказ до классификации. Сейчас инструменты сами возвращают «Unknown action», и это поведение остаётся.
 

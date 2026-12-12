@@ -168,6 +168,72 @@ host_key = "accept-new"
 - Если команда завершила shell (`exit`, `set -e`), сессия закрывается. Она закрывается и при обрыве SSH-соединения или после `ssh_disconnect`.
 - Сессии живут в процессе-владельце брокера. На один сервер — не больше 8 открытых, потому что `sshd` по умолчанию даёт 10 каналов на соединение.
 
+## Postgres
+
+Инструменты `db_list`, `db_query` и `db_dump` работают с Postgres на сервере из инвентаря. Способ доступа задаёт таблица `[servers.<имя>.postgres]`. Если её нет, инструменты отказывают и называют таблицу, которую нужно добавить. Разовые соединения `adhoc-…` и алиасы из `~/.ssh/config` без инвентаря не поддерживаются.
+
+```toml
+# psql и pg_dump на самом сервере
+[servers.db-1.postgres]
+user = "app"
+database = "app"            # база по умолчанию
+host = "127.0.0.1"          # необязательно: -h, хост или каталог сокета
+port = 5432                 # необязательно: -p
+
+# Postgres в поде k3s: команда идёт через kubectl exec на сервере
+[servers.sb-app.postgres]
+exec = "kubectl"
+namespace = "db"
+pod = "postgres-0"          # или statefulset/postgres; вместо pod можно selector = "app=postgres"
+container = "postgres"      # необязательно
+kubeconfig = "/etc/rancher/k3s/k3s.yaml"   # необязательно
+sudo = true                 # необязательно: sudo -n kubectl, если kubeconfig читает только root
+user = "postgres"
+database = "app"
+```
+
+| Поле | По умолчанию | Значение |
+| --- | --- | --- |
+| `exec` | `host` | `host`: `psql` на сервере. `kubectl`: `psql` в поде через `kubectl exec -i` |
+| `user`, `database` | не заданы | `-U` и база по умолчанию. Без `database` вызов должен передать `database` |
+| `host`, `port` | не заданы | `-h` и `-p` |
+| `sudo` | `false` | Префикс `sudo -n` для `kubectl` или для `psql` при `exec = "host"` |
+| `namespace`, `container`, `kubeconfig` | не заданы | Только для `kubectl` |
+| `pod` или `selector` | — | Только для `kubectl`, нужно одно из двух. С `selector` берётся первый под из `kubectl get pod -l` |
+
+Пароль. Поля `password` в файле нет. Есть два способа:
+
+- Без пароля. В поде официального образа и CloudNativePG `psql` через локальный сокет входит по trust или peer. Это основной способ для k3s.
+- Переменная `SSH_MCP_<ИМЯ>_PG_PASSWORD` в окружении ssh-mcp. ssh-mcp передаёт пароль в stdin команды. Команда читает его в `PGPASSWORD` через `IFS= read -r`. Пароля нет в командной строке процессов на сервере, в плане вызова и в журнале аудита. Для `kubectl` пароль идёт в под тем же stdin.
+
+Инструменты:
+
+- `db_list` (R) — без `database` список баз, с `database` список таблиц `схема.таблица`.
+- `db_query` (R) — один SELECT, ответ в CSV. Лимит строк: по умолчанию 100, не больше 10000. Запрос выполняется в `BEGIN READ ONLY` с `statement_timeout` 50 секунд, затем `ROLLBACK`.
+- `db_dump` (W) — `pg_dump` в новый файл на сервере по абсолютному пути `outputPath`. Формат `custom` (по умолчанию) или `plain`, `tables` ограничивает таблицы. Существующий файл не перезаписывается (`set -C`). В `restricted` вызов всегда получает отказ: команда пишет файл перенаправлением `>`.
+
+Проверка `db_query` повторяет `isSafeQuery` mcp-ssh-manager и строже его:
+
+- запрос начинается с `SELECT`;
+- внутри нет `;`, допускается один `;` в конце;
+- нет комментариев `--` и `/*` и нет обратной косой черты: через `\!` psql выполняет команды shell;
+- нет запрещённых слов, функций и префиксов, в том числе внутри строк: `insert`, `update`, `delete`, `into`, `copy`, `pg_terminate_backend`, `pg_read_*`, `lo_*`, `dblink*` и другие.
+
+Слова сравниваются целиком, поэтому `updated_at` проходит. В оригинале такой столбец отклоняется. Вторая линия защиты — `READ ONLY`: функция, которая пишет в базу, получает ошибку от Postgres.
+
+SQL передаётся в `psql` через heredoc в кавычках, shell его не разбирает. План вызова содержит весь SQL, поэтому `deny_patterns` сервера проверяют и `db_query`, и `db_list`, хотя это R. Пример строки в журнале:
+
+```
+psql -X -q -v ON_ERROR_STOP=1 -U 'app' -d 'app' --csv <<'__SSH_MCP_SQL__'
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = 50000;
+SELECT * FROM (
+SELECT id FROM users
+) AS ssh_mcp_q LIMIT 101;
+ROLLBACK;
+__SSH_MCP_SQL__
+```
+
 ## Политика
 
 Решения описаны в [ADR 0001](docs/adr/0001-inventory-policy-hostkeys.md), раздел 2. Проверку делает процесс-владелец брокера до обращения к серверу. Вызов через прокси брокера проверяется так же, как прямой.
@@ -176,8 +242,8 @@ host_key = "accept-new"
 
 Классы вызовов:
 
-- **R** — чтение: `vps_system_stats`, `vps_logs`, `vps_file_read`, `ssh_download_file`, `ssh_list_files`, `ssh_sync` с сервера или с `dryRun`, `vps_health_check`, а также действия чтения у `vps_process`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`, `ssh_session_start` (`cwd` проверяется как `cd '<путь>'`).
-- **W** — запись, команду строит ssh-mcp: `ssh_upload_file` (проверяется как `sftp put '<путь>'`), `ssh_sync` на сервер, `vps_process kill`, `vps_file_ops` кроме `find`, `vps_cron add|remove`, `vps_docker start|stop|restart|pull`, `ubuntu_service_control start|stop|restart|reload|enable|disable`, `ssh_tunnel_create` (раздел «Туннели»).
+- **R** — чтение: `db_list`, `db_query`, `vps_system_stats`, `vps_logs`, `vps_file_read`, `ssh_download_file`, `ssh_list_files`, `ssh_sync` с сервера или с `dryRun`, `vps_health_check`, а также действия чтения у `vps_process`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`, `ssh_session_start` (`cwd` проверяется как `cd '<путь>'`).
+- **W** — запись, команду строит ssh-mcp: `db_dump`, `ssh_upload_file` (проверяется как `sftp put '<путь>'`), `ssh_sync` на сервер, `vps_process kill`, `vps_file_ops` кроме `find`, `vps_cron add|remove`, `vps_docker start|stop|restart|pull`, `ubuntu_service_control start|stop|restart|reload|enable|disable`, `ssh_tunnel_create` (раздел «Туннели»).
 - **C** — команда агента: `ssh_exec`, `ssh_execute_group` (на каждом сервере), `vps_docker exec`, `ssh_session_send`.
 - **L** — локальные: `ssh_list_servers`, `ssh_connect`, `ssh_disconnect`, `ssh_tunnel_list`, `ssh_tunnel_close`, `ssh_host_key`, `ssh_session_list`, `ssh_session_close`. Политика их не проверяет, кроме `ssh_host_key accept|remove`: в `readonly` отказ, в `restricted` вопрос всегда, в `unrestricted` вопрос, если `confirm = "writes"`.
 
@@ -191,7 +257,7 @@ host_key = "accept-new"
 
 Правила для всех режимов:
 
-- Если W или C совпала с `deny_patterns`, вызов получает отказ. Deny сильнее allow. `deny_patterns` ищутся в любом месте строки.
+- Если W или C совпала с `deny_patterns`, вызов получает отказ. Для `db_list` и `db_query` это правило действует тоже, хотя они R: их команда содержит SQL агента. Deny сильнее allow. `deny_patterns` ищутся в любом месте строки.
 - Для `allow_patterns` ssh-mcp делит команду на сегменты по `;`, `&&`, `||`, `|`, `&` и переводу строки вне кавычек. Каждый сегмент должен подойти под allow-шаблон сам.
 - Команда с `$(`, `` ` ``, `<(` или `>(` под `allow_patterns` не подходит никогда.
 - Перенаправления `>` и `>>` под `allow_patterns` разрешены только в `/dev/null` и в форме `2>&1`.
@@ -361,6 +427,7 @@ ssh-mcp проверяет ключ сервера до входа на серв
   `vps_health_check`
 - **Tunnels:** `ssh_tunnel_create`, `ssh_tunnel_list`, `ssh_tunnel_close`
 - **Sessions:** `ssh_session_start`, `ssh_session_send`, `ssh_session_list`, `ssh_session_close`
+- **Postgres:** `db_list`, `db_query`, `db_dump` (see «Postgres» above)
 
 Pass a server name (see `ssh_list_servers`) as `server` to any tool; the connection opens on
 first use. `ssh_connect` is only for one-off hosts that are not configured.

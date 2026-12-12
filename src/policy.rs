@@ -53,6 +53,9 @@ pub struct Plan {
     /// An L call that changes the owner's trust state: `ssh_host_key
     /// accept|remove` (ADR 2.3, 4.5).
     pub local_write: bool,
+    /// `deny_patterns` apply even to an R call: the command carries the
+    /// agent's text, such as the SQL of `db_query` (issue #25).
+    pub deny_read: bool,
 }
 
 impl Plan {
@@ -62,7 +65,14 @@ impl Plan {
             action: action.map(str::to_string),
             command: command.into(),
             local_write: false,
+            deny_read: false,
         }
+    }
+
+    /// Check `deny_patterns` for this plan in every class.
+    pub fn deny_read(mut self) -> Self {
+        self.deny_read = true;
+        self
     }
 
     /// An L call that writes ssh-mcp's known_hosts.
@@ -117,7 +127,8 @@ pub fn decide(s: &Settings, plan: &Plan) -> Decision {
             }
         };
     }
-    if matches!(plan.class, Class::R | Class::L) {
+    let read = matches!(plan.class, Class::R | Class::L);
+    if read && !plan.deny_read {
         return Decision::Allow("чтение".into());
     }
 
@@ -127,6 +138,12 @@ pub fn decide(s: &Settings, plan: &Plan) -> Decision {
         Ok(d) => d,
         Err(e) => return Decision::Deny(e),
     };
+    if read {
+        return match deny.iter().find(|re| re.is_match(&plan.command)) {
+            Some(p) => Decision::Deny(format!("команда совпала с deny_patterns {:?}", p.as_str())),
+            None => Decision::Allow("чтение".into()),
+        };
+    }
     let allow = match compile(&s.allow, "allow_patterns") {
         Ok(a) => a,
         Err(e) => return Decision::Deny(e),
@@ -529,6 +546,20 @@ mod tests {
     }
     fn is_ask(d: &Decision) -> bool {
         matches!(d, Decision::Ask(_))
+    }
+
+    #[test]
+    fn deny_read_applies_deny_patterns_to_reads() {
+        let ro = settings(Mode::Readonly, Confirm::Never, &[], &[r"(?i)\bsecret\b"]);
+        let q = || r("psql <<'EOF'\nSELECT * FROM secret\nEOF");
+        // A plain R call does not look at deny_patterns (ADR 2.2).
+        assert!(is_allow(&decide(&ro, &q())));
+        assert!(is_deny(&decide(&ro, &q().deny_read())));
+        assert!(is_allow(&decide(&ro, &r("SELECT 1").deny_read())));
+        // Restricted: still an R call, allow_patterns are not needed.
+        let rs = settings(Mode::Restricted, Confirm::Never, &[], &[r"secret"]);
+        assert!(is_allow(&decide(&rs, &r("SELECT 1").deny_read())));
+        assert!(is_deny(&decide(&rs, &q().deny_read())));
     }
 
     #[test]

@@ -149,6 +149,73 @@ struct ServerTable {
     deny_patterns: Vec<String>,
     audit: Option<bool>,
     host_key: Option<HostKeyMode>,
+    postgres: Option<Postgres>,
+}
+
+/// Where `psql` and `pg_dump` run (issue #25).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PgExec {
+    /// On the server itself.
+    #[default]
+    Host,
+    /// Inside a pod, through `kubectl exec` on the server.
+    Kubectl,
+}
+
+/// The `[servers.<name>.postgres]` table: how the db_* tools reach Postgres
+/// on that server. The password is never here: it comes from
+/// `SSH_MCP_<STEM>_PG_PASSWORD`, or there is none (peer/trust auth).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Postgres {
+    #[serde(default)]
+    pub exec: PgExec,
+    /// `-h`: a host or a socket directory. Unset: the default socket.
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    /// Database used when a call names none.
+    pub database: Option<String>,
+    /// Prefix the command with `sudo -n`, e.g. for a root-only kubeconfig.
+    #[serde(default)]
+    pub sudo: bool,
+    // ── exec = "kubectl" ──
+    pub namespace: Option<String>,
+    /// Pod name, or `type/name` such as `statefulset/postgres`.
+    pub pod: Option<String>,
+    /// Label selector; the first matching pod is used. Instead of `pod`.
+    pub selector: Option<String>,
+    pub container: Option<String>,
+    pub kubeconfig: Option<String>,
+}
+
+impl Postgres {
+    /// Errors that make the server's entry invalid.
+    fn validate(&self) -> Result<(), String> {
+        let kube = [
+            ("namespace", &self.namespace),
+            ("pod", &self.pod),
+            ("selector", &self.selector),
+            ("container", &self.container),
+            ("kubeconfig", &self.kubeconfig),
+        ];
+        match self.exec {
+            PgExec::Host => {
+                if let Some((k, _)) = kube.iter().find(|(_, v)| v.is_some()) {
+                    return Err(format!("postgres.{k} needs exec = \"kubectl\""));
+                }
+            }
+            PgExec::Kubectl => match (&self.pod, &self.selector) {
+                (None, None) => {
+                    return Err("postgres: exec = \"kubectl\" needs pod or selector".into())
+                }
+                (Some(_), Some(_)) => return Err("postgres: set pod or selector, not both".into()),
+                _ => {}
+            },
+        }
+        Ok(())
+    }
 }
 
 /// Effective settings of one named server: inventory fields with
@@ -172,6 +239,8 @@ pub struct Server {
     pub deny_patterns: Vec<String>,
     pub audit: bool,
     pub host_key: HostKeyMode,
+    /// `[servers.<name>.postgres]`, for the db_* tools.
+    pub postgres: Option<Postgres>,
 }
 
 impl Server {
@@ -194,6 +263,7 @@ impl Server {
             deny_patterns: Vec::new(),
             audit: defaults.audit,
             host_key: defaults.host_key,
+            postgres: None,
         }
     }
 }
@@ -395,6 +465,9 @@ fn parse_server(
     if let Some(p) = t.allow_patterns.iter().find(|p| !p.starts_with('^')) {
         return Err(fail(format!("allow_patterns: {p:?} must start with `^`")));
     }
+    if let Some(pg) = &t.postgres {
+        pg.validate().map_err(fail)?;
+    }
 
     Ok(Server {
         name: name.to_string(),
@@ -414,6 +487,7 @@ fn parse_server(
         audit: t.audit.unwrap_or(defaults.audit),
         // ADR 1.2: `host_key` defaults to `strict`, not to [defaults].
         host_key: t.host_key.unwrap_or(HostKeyMode::Strict),
+        postgres: t.postgres,
     })
 }
 
@@ -913,6 +987,13 @@ pub fn env_secrets(name: &str) -> (Option<String>, Option<String>) {
             .filter(|v| !v.is_empty())
     };
     (get("PASSWORD"), get("PASSPHRASE"))
+}
+
+/// Postgres password for a server: `SSH_MCP_<STEM>_PG_PASSWORD` (issue #25).
+pub fn env_pg_password(name: &str) -> Option<String> {
+    std::env::var(format!("SSH_MCP_{}_PG_PASSWORD", env_stem(name)))
+        .ok()
+        .filter(|v| !v.is_empty())
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────
