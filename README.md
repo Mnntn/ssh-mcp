@@ -442,17 +442,31 @@ broker/role messages).
 
 ## Broker (multi-instance connection sharing)
 
-The first instance becomes the owner of a per-machine rendezvous endpoint — a named
-pipe (`\\.\pipe\ssh-mcp-broker-v1`) on Windows, or a Unix domain socket under
-`$XDG_RUNTIME_DIR` (falling back to the temp dir) on Linux/macOS — and holds the live
-connections. Later instances act as proxies that forward `tools/call` to the owner, so a
-connection opened in one client is usable from another. Tool schemas are served locally
-by every instance. On a platform with neither transport, each instance is a standalone
-owner.
+The first instance becomes the owner of a per-machine rendezvous endpoint and holds the
+live connections:
 
-Limitation: if the owner process exits, existing proxies do not currently re-elect a new
-owner mid-session — restart the affected client. A newly started instance always elects
-correctly (and clears a stale socket).
+- **Windows:** the named pipe `\\.\pipe\ssh-mcp-broker-v1`.
+- **Linux/macOS:** the Unix socket `broker-v1.sock` in the directory `ssh-mcp-<uid>`
+  under `$XDG_RUNTIME_DIR` (or the temp dir when it is unset). The directory is 0700 and
+  must belong to the current user; the socket is 0600. If that path is longer than the
+  `sun_path` limit (103 bytes on macOS), the directory is `/tmp/ssh-mcp-<uid>` instead.
+  If no usable path exists, the error is logged and the instance runs as a standalone
+  owner.
+
+Later instances act as proxies that forward `tools/call` to the owner, so a connection
+opened in one client is usable from another. Tool schemas are served locally by every
+instance. On a platform with neither transport, each instance is a standalone owner.
+
+If the owner process exits, the next call through a proxy runs the election again. One
+process becomes the new owner: it reads its own inventory, keeps the pool, the audit log
+and the tunnels, and checks the policy itself. The other proxies connect to it. On Unix
+the election runs under a lock file next to the socket, so two proxies never both become
+owners. Connections and tunnels of the old owner are lost; the new owner opens a
+connection again on the first call that names the server.
+
+A call is repeated after the election once, and only if it never reached the old owner.
+If the owner exited while the call was running, the result is unknown: the call returns
+an error and is not repeated. Check the server state before you run it again.
 
 ## Tests
 
@@ -469,7 +483,10 @@ cancels or does not support elicitation. Auto-connect, reconnect
 after a dropped connection and the no-retry rule run against an in-process SSH server on
 127.0.0.1. Protocol and
 broker behavior are checked by sending an `initialize` + `tools/list` sequence to the
-binary and by running two instances to confirm owner/proxy election.
+binary and by running two instances to confirm owner/proxy election. Broker re-election
+runs in one process with a socket in a temporary directory: a proxy takes over after the
+owner exits, two proxies elect exactly one new owner, a call cut off by the owner's exit
+is not repeated, and the socket directory and socket are private.
 
 ## License
 
