@@ -11,6 +11,9 @@ mod server;
 mod ssh_config;
 mod state;
 mod tools;
+mod tunnel;
+#[cfg(test)]
+mod tunnel_tests;
 
 use broker::Election;
 use server::SshMcpServer;

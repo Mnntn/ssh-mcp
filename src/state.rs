@@ -63,10 +63,44 @@ pub struct VpsClientHandler {
     pub host: String,
     pub port: u16,
     pub policy: HostKeyPolicy,
+    /// Local port that receives the connections of a remote tunnel.
+    pub forward_to: Option<u16>,
+    /// Those connections; they end with the SSH session.
+    pub forwarded: tokio::task::JoinSet<()>,
 }
 
 impl russh::client::Handler for VpsClientHandler {
     type Error = russh::Error;
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        _connected_address: &str,
+        _connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        while self.forwarded.try_join_next().is_some() {}
+        let Some(port) = self.forward_to else {
+            // We asked for no forwarding on this connection.
+            let _ = channel.close().await;
+            return Ok(());
+        };
+        self.forwarded.spawn(async move {
+            match tokio::net::TcpStream::connect(crate::tunnel::loopback(port)).await {
+                Ok(mut local) => {
+                    let mut remote = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+                }
+                Err(e) => {
+                    tracing::warn!(port, error = %e, "remote tunnel: nothing to forward to");
+                    let _ = channel.close().await;
+                }
+            }
+        });
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,

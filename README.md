@@ -8,12 +8,13 @@
 - переименовали крейт, бинарник и префикс переменных окружения (`SSHCONNECT_` → `SSH_MCP_`).
 
 - инструменты принимают имя сервера из инвентаря или `~/.ssh/config`, соединение открывается само при первом вызове (раздел «Инвентарь серверов» ниже);
-- политика `unrestricted` / `readonly` / `restricted`, подтверждение через MCP elicitation и журнал аудита (раздел «Политика» ниже).
+- политика `unrestricted` / `readonly` / `restricted`, подтверждение через MCP elicitation и журнал аудита (раздел «Политика» ниже);
+- SSH-туннели local, remote и SOCKS5 (раздел «Туннели» ниже).
 
 Что ещё планируем (план в issues репозитория):
 
 - строгая проверка host key по умолчанию (#19);
-- переносим из mcp-ssh-manager туннели, группы серверов, сессии с состоянием, Postgres и rsync.
+- переносим из mcp-ssh-manager группы серверов, сессии с состоянием, Postgres и rsync.
 
 Замер 11.12.2026 на macOS arm64: процесс-владелец с открытым соединением занимает 10,7 МБ RSS, прокси брокера 9,6 МБ. Node-версия mcp-ssh-manager 3.7.0 на той же работе заняла 93,2 МБ.
 
@@ -101,6 +102,33 @@ host_key = "accept-new"
 
 `ssh_list_servers` показывает имя, источник, адрес, пользователя, описание, группы, поля политики, состояние соединения и ошибку конфигурации. Секретов в ответе нет.
 
+## Туннели
+
+| Инструмент | Что делает |
+| --- | --- |
+| `ssh_tunnel_create` | Открывает туннель, возвращает `tunnelId` и адрес, который слушает |
+| `ssh_tunnel_list` | Показывает открытые туннели, можно выбрать один `server` |
+| `ssh_tunnel_close` | Закрывает туннель по `tunnelId` и освобождает порт |
+
+| `type` | Куда идут соединения | Параметры |
+| --- | --- | --- |
+| `local` | `127.0.0.1:localPort` → `remoteHost:remotePort`, как их видит сервер | все три обязательны |
+| `remote` | `remoteHost:remotePort` на сервере → `127.0.0.1:localPort` на этой машине | `localPort`, `remotePort`; `remoteHost` по умолчанию `127.0.0.1` |
+| `dynamic` | SOCKS5 на `127.0.0.1:localPort` без пароля, только `CONNECT` | `localPort` |
+
+```json
+{"server": "prod-1", "type": "local", "localPort": 15432, "remoteHost": "db", "remotePort": 5432}
+```
+
+- `localPort: 0` у `local` и `dynamic` берёт свободный порт. `remotePort: 0` у `remote` отдаёт выбор порта серверу.
+- Локальные порты слушают только `127.0.0.1`. Адрес, кроме `127.0.0.1`, на сервере открывается, только если это разрешает `GatewayPorts` в `sshd`.
+- Туннели живут в процессе-владельце брокера, поэтому их видят все клиенты. Они закрываются вместе с этим процессом.
+- У каждого туннеля своё SSH-соединение, чтобы долгая команда его не останавливала. `ssh_disconnect` такой туннель не закрывает, для этого есть `ssh_tunnel_close`.
+- Туннель к разовому `adhoc-…` идёт по его соединению и закрывается после `ssh_disconnect`. Пока на нём выполняется команда, новые соединения туннеля ждут. Тип `remote` для разового соединения недоступен.
+- Если SSH-соединение оборвалось, ssh-mcp закрывает туннель и убирает его из списка. Заново он его не открывает.
+- `ssh_tunnel_create` — класс W. `readonly` и `restricted` отказывают, `allow_patterns` этого не меняет. `deny_patterns` и `confirm = "writes"` действуют на строку вида `tunnel local 127.0.0.1:15432 -> db:5432`, `tunnel remote 127.0.0.1:9000 -> 127.0.0.1:3000` или `tunnel dynamic 127.0.0.1:1080`.
+- `ssh_tunnel_list` и `ssh_tunnel_close` — класс L.
+
 ## Политика
 
 Решения описаны в [ADR 0001](docs/adr/0001-inventory-policy-hostkeys.md), раздел 2. Проверку делает процесс-владелец брокера до обращения к серверу. Вызов через прокси брокера проверяется так же, как прямой.
@@ -110,9 +138,9 @@ host_key = "accept-new"
 Классы вызовов:
 
 - **R** — чтение: `vps_system_stats`, `vps_logs`, `vps_file_read`, `ssh_download_file`, `ssh_list_files`, `vps_health_check`, а также действия чтения у `vps_process`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`.
-- **W** — запись, команду строит ssh-mcp: `ssh_upload_file` (проверяется как `sftp put '<путь>'`), `vps_process kill`, `vps_file_ops` кроме `find`, `vps_cron add|remove`, `vps_docker start|stop|restart|pull`, `ubuntu_service_control start|stop|restart|reload|enable|disable`.
+- **W** — запись, команду строит ssh-mcp: `ssh_upload_file` (проверяется как `sftp put '<путь>'`), `vps_process kill`, `vps_file_ops` кроме `find`, `vps_cron add|remove`, `vps_docker start|stop|restart|pull`, `ubuntu_service_control start|stop|restart|reload|enable|disable`, `ssh_tunnel_create` (раздел «Туннели»).
 - **C** — команда агента: `ssh_exec`, `vps_docker exec`.
-- **L** — локальные: `ssh_list_servers`, `ssh_connect`, `ssh_disconnect`. Политика их не проверяет.
+- **L** — локальные: `ssh_list_servers`, `ssh_connect`, `ssh_disconnect`, `ssh_tunnel_list`, `ssh_tunnel_close`. Политика их не проверяет.
 
 Режимы:
 
@@ -221,6 +249,7 @@ toolchain required to run them.
 - **Server administration:** `vps_system_stats`, `vps_logs`, `vps_process`,
   `vps_file_read`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`,
   `vps_health_check`
+- **Tunnels:** `ssh_tunnel_create`, `ssh_tunnel_list`, `ssh_tunnel_close`
 
 Pass a server name (see `ssh_list_servers`) as `server` to any tool; the connection opens on
 first use. `ssh_connect` is only for one-off hosts that are not configured.
