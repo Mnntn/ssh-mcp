@@ -3,6 +3,7 @@ use rmcp::{transport::stdio, ServiceExt};
 use tracing_subscriber::{fmt, EnvFilter};
 
 mod broker;
+mod confirm;
 mod inventory;
 mod server;
 mod ssh_config;
@@ -32,7 +33,7 @@ async fn main() -> Result<()> {
             owner
         }
         #[cfg(any(windows, unix))]
-        Election::Proxy(peer) => SshMcpServer::new_proxy(peer),
+        Election::Proxy(peer, stdio) => SshMcpServer::new_proxy(peer, stdio),
         Election::OwnerLocal => SshMcpServer::new(),
     };
 

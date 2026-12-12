@@ -25,8 +25,10 @@ use crate::state::{
 #[derive(Clone)]
 pub enum ServerRole {
     Owner,
+    /// Forwards to the owner. The cell receives this process's stdio peer, so
+    /// the owner's confirmation requests reach the human (ADR 3.3).
     #[cfg(any(windows, unix))]
-    Proxy(rmcp::Peer<rmcp::RoleClient>),
+    Proxy(rmcp::Peer<rmcp::RoleClient>, crate::broker::StdioPeer),
 }
 
 /// The MCP server struct. Must be Clone — every field is Arc-backed.
@@ -75,12 +77,12 @@ impl SshMcpServer {
     /// Build a Proxy server that forwards tool calls to the broker owner over
     /// the given client peer. Local state stays empty (unused).
     #[cfg(any(windows, unix))]
-    pub fn new_proxy(peer: rmcp::Peer<rmcp::RoleClient>) -> Self {
+    pub fn new_proxy(peer: rmcp::Peer<rmcp::RoleClient>, stdio: crate::broker::StdioPeer) -> Self {
         Self {
             pool: ConnectionPool::new(),
             inventory: Arc::new(InventoryStore::new(InventoryStore::default_path())),
             ssh_config: None,
-            role: ServerRole::Proxy(peer),
+            role: ServerRole::Proxy(peer, stdio),
             tool_router: Self::build_router(),
         }
     }
@@ -396,13 +398,36 @@ impl ServerHandler for SshMcpServer {
     ) -> Result<CallToolResult, ErrorData> {
         match &self.role {
             ServerRole::Owner => {
+                // PROTOTYPE (#18, step 1): ask for confirmation before every
+                // call when SSH_MCP_ELICIT_PROBE is set. Replaced by the policy.
+                if std::env::var_os("SSH_MCP_ELICIT_PROBE").is_some() {
+                    let id = crate::confirm::request_id();
+                    let msg = format!(
+                        "[ssh-mcp] probe\n{}: {}\nЗапрос {id}",
+                        request.name,
+                        serde_json::to_string(&request.arguments).unwrap_or_default()
+                    );
+                    let (outcome, ms) =
+                        crate::confirm::ask(&context.peer, msg, crate::confirm::TIMEOUT).await;
+                    tracing::info!(id = %id, outcome = ?outcome, ms, "probe confirmation");
+                    if outcome != crate::confirm::Outcome::Accepted {
+                        return Ok(CallToolResult::error(vec![Content::text(format!(
+                            "policy: {} (request {id})",
+                            outcome.refusal()
+                        ))]));
+                    }
+                }
                 let tcc = ToolCallContext::new(self, request, context);
                 self.tool_router.call(tcc).await
             }
             #[cfg(any(windows, unix))]
-            ServerRole::Proxy(peer) => peer.call_tool(request).await.map_err(|e| {
-                ErrorData::internal_error(format!("broker proxy call failed: {e}"), None)
-            }),
+            ServerRole::Proxy(peer, stdio) => {
+                // The stdio client is the one this call came from.
+                let _ = stdio.set(context.peer.clone());
+                peer.call_tool(request).await.map_err(|e| {
+                    ErrorData::internal_error(format!("broker proxy call failed: {e}"), None)
+                })
+            }
         }
     }
 
