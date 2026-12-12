@@ -47,8 +47,14 @@ thiserror = "2"
 # Connection ID generation
 uuid = { version = "1", features = ["v4"] }
 
-# Locating the per-user known_hosts file (~/.ssh-mcp/known_hosts)
+# Home directory for ~/.config/ssh-mcp and the known_hosts files
 dirs = "5"
+
+# Hashed known_hosts names |1|salt|hash (HMAC-SHA1), as OpenSSH writes them.
+# Same versions russh already uses.
+hmac = "0.12"
+sha1 = "0.10"
+data-encoding = "2"
 
 # Logging
 tracing = "0.1"

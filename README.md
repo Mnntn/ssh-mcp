@@ -9,11 +9,11 @@
 
 - инструменты принимают имя сервера из инвентаря или `~/.ssh/config`, соединение открывается само при первом вызове (раздел «Инвентарь серверов» ниже);
 - политика `unrestricted` / `readonly` / `restricted`, подтверждение через MCP elicitation и журнал аудита (раздел «Политика» ниже);
-- SSH-туннели local, remote и SOCKS5 (раздел «Туннели» ниже).
+- SSH-туннели local, remote и SOCKS5 (раздел «Туннели» ниже);
+- строгая проверка host key по умолчанию и инструмент `ssh_host_key` (раздел «Host key» ниже).
 
 Что ещё планируем (план в issues репозитория):
 
-- строгая проверка host key по умолчанию (#19);
 - переносим из mcp-ssh-manager группы серверов, сессии с состоянием и Postgres.
 
 Замер 11.12.2026 на macOS arm64: процесс-владелец с открытым соединением занимает 10,7 МБ RSS, прокси брокера 9,6 МБ. Node-версия mcp-ssh-manager 3.7.0 на той же работе заняла 93,2 МБ.
@@ -78,7 +78,7 @@ host_key = "accept-new"
 | `description`, `groups` | пусто | Показываются в `ssh_list_servers` |
 | `mode`, `confirm`, `audit` | из `[defaults]` | Политика, раздел «Политика» ниже |
 | `allow_patterns`, `deny_patterns` | `[]` | Regex для политики. Каждый allow-шаблон начинается с `^` |
-| `host_key` | `strict` | Проверка host key (#19). Пока только разбирается |
+| `host_key` | `strict` | `strict`, `accept-new` или `accept-any`, раздел «Host key» ниже. В `[defaults]` допустим только `strict` |
 
 Правила загрузки:
 
@@ -160,7 +160,7 @@ host_key = "accept-new"
 - **R** — чтение: `vps_system_stats`, `vps_logs`, `vps_file_read`, `ssh_download_file`, `ssh_list_files`, `ssh_sync` с сервера или с `dryRun`, `vps_health_check`, а также действия чтения у `vps_process`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`.
 - **W** — запись, команду строит ssh-mcp: `ssh_upload_file` (проверяется как `sftp put '<путь>'`), `ssh_sync` на сервер, `vps_process kill`, `vps_file_ops` кроме `find`, `vps_cron add|remove`, `vps_docker start|stop|restart|pull`, `ubuntu_service_control start|stop|restart|reload|enable|disable`, `ssh_tunnel_create` (раздел «Туннели»).
 - **C** — команда агента: `ssh_exec`, `ssh_execute_group` (на каждом сервере), `vps_docker exec`.
-- **L** — локальные: `ssh_list_servers`, `ssh_connect`, `ssh_disconnect`, `ssh_tunnel_list`, `ssh_tunnel_close`. Политика их не проверяет.
+- **L** — локальные: `ssh_list_servers`, `ssh_connect`, `ssh_disconnect`, `ssh_tunnel_list`, `ssh_tunnel_close`, `ssh_host_key`. Политика их не проверяет, кроме `ssh_host_key accept|remove`: в `readonly` отказ, в `restricted` вопрос всегда, в `unrestricted` вопрос, если `confirm = "writes"`.
 
 Режимы:
 
@@ -281,10 +281,62 @@ Built on the `rmcp` MCP SDK. SSH is pure Rust via `russh` (no OpenSSL/C dependen
 [Releases page](https://github.com/Mnntn/ssh-mcp/releases) — no Rust
 toolchain required to run them.
 
+## Host key
+
+Решения описаны в [ADR 0001](docs/adr/0001-inventory-policy-hostkeys.md), раздел 4.
+
+ssh-mcp проверяет ключ сервера до входа на сервер. Ключ сверяется с такими файлами:
+
+1. `UserKnownHostsFile` и `GlobalKnownHostsFile` из `ssh -G`. Обычно это `~/.ssh/known_hosts`, `~/.ssh/known_hosts2` и системный файл.
+2. Свой файл ssh-mcp `~/.config/ssh-mcp/known_hosts`. Переменная `SSH_MCP_KNOWN_HOSTS` задаёт другой путь. ssh-mcp пишет только в этот файл.
+3. Старые файлы `~/.ssh-mcp/known_hosts` и `~/.ssh-connect/known_hosts` в формате `host:port <ключ>`. ssh-mcp их только читает.
+
+Хост ищется по `HostKeyAlias`, если он задан. Иначе ищется адрес, а для порта не 22 — форма `[host]:port`. Разбор понимает списки имён через запятую, хешированные имена `|1|…`, шаблоны `*` и `?`, отрицание `!`, табуляции и маркер `@revoked`. Строку, которую не удалось прочитать, ssh-mcp пропускает и пишет предупреждение в лог. Маркер `@cert-authority` не поддерживается: если хост известен только через него, подключение получает отказ с объяснением.
+
+Перед подключением ssh-mcp просит у сервера сначала те типы ключей, которые уже есть в known_hosts для этого хоста. OpenSSH делает так же.
+
+Режимы поля `host_key`:
+
+| Режим | Неизвестный хост | Ключ изменился | Ключ отозван |
+| --- | --- | --- | --- |
+| `strict` (по умолчанию) | отказ | отказ | отказ |
+| `accept-new` | ключ записывается в файл ssh-mcp, подключение идёт | отказ | отказ |
+| `accept-any` | подключение без проверки | подключение без проверки | подключение без проверки |
+
+- `accept-new` и `accept-any` задаются только у отдельного сервера в `[servers.<имя>]`. Если они стоят в `[defaults]`, инвентарь не загружается.
+- При `accept-any` каждое подключение пишет предупреждение в stderr и строку `phase = "host_key"` в журнал аудита. `accept-new` пишет такую строку, когда запоминает новый ключ.
+- Разовые соединения `ssh_connect` всегда работают в `strict`.
+
+Отказ для неизвестного хоста содержит имя, по которому шёл поиск, тип и SHA256-отпечаток ключа. Добавить ключ можно двумя способами:
+
+1. Владелец выполняет `ssh <алиас>` в терминале и сверяет отпечаток. Это основной способ.
+2. Агент вызывает `ssh_host_key` с `action: "accept"` и этим отпечатком.
+
+Отказ для изменившегося ключа называет файл и строку старого ключа. Если смена ожидаемая, владелец удаляет старую строку: для `~/.ssh/known_hosts` командой `ssh-keygen -R '<имя>'`, для файла ssh-mcp вызовом `ssh_host_key` с `action: "remove"`.
+
+Инструмент `ssh_host_key`:
+
+| Действие | Что делает |
+| --- | --- |
+| `list` | Строки файла ssh-mcp и совпадения во всех файлах для серверов инвентаря. С `server` — только для этого сервера |
+| `show` | Подключается до входа и возвращает тип, отпечаток и ключ сервера. Ничего не сохраняет |
+| `verify` | Сравнивает ключ сервера с known_hosts: `known`, `changed`, `unknown`, `revoked`, `other-types`, `cert-authority` |
+| `accept` | Записывает ключ в файл ssh-mcp. Нужен параметр `fingerprint` |
+| `remove` | Удаляет строки этого сервера из файла ssh-mcp |
+
+Правила для `accept`:
+
+- ssh-mcp заново получает ключ сервера и записывает его, только если отпечаток совпал с `fingerprint`.
+- `accept` не перекрывает другой ключ того же типа. Если он записан в `~/.ssh/known_hosts` или в системном файле, нужен `ssh-keygen -R` от владельца. Если он в файле ssh-mcp, сначала нужен `remove`.
+- Если в `ssh -G` стоит `HashKnownHosts yes`, имя в новой строке хешируется.
+- `accept` и `remove` проходят через политику сервера: в `readonly` отказ.
+
+`ssh_host_key` работает с именами серверов. Для разовых хостов ключ добавляет владелец через `ssh <хост>` в терминале.
+
 ## Tools
 
 - **SSH:** `ssh_list_servers`, `ssh_connect`, `ssh_exec`, `ssh_upload_file`, `ssh_download_file`,
-  `ssh_list_files`, `ssh_sync`, `ssh_disconnect`, `ssh_execute_group`
+  `ssh_list_files`, `ssh_sync`, `ssh_disconnect`, `ssh_execute_group`, `ssh_host_key`
 - **Server administration:** `vps_system_stats`, `vps_logs`, `vps_process`,
   `vps_file_read`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`,
   `vps_health_check`
@@ -351,10 +403,10 @@ broker/role messages).
 
 - **Environment variable prefix:** `SSH_MCP_`. The old `SSHCONNECT_` names are still read
   as a fallback.
-- **Host-key checking:** accepts any key by default. Set `SSH_MCP_HOST_KEY_CHECK=tofu`
-  (the old `SSHCONNECT_HOST_KEY_CHECK` and `VPS_HOST_KEY_CHECK` are also accepted) to
-  enable trust-on-first-use against `~/.ssh-mcp/known_hosts`, which refuses a later key
-  mismatch. If only the old `~/.ssh-connect/known_hosts` exists, it is used instead.
+- **Host-key checking:** strict by default, against the known_hosts files of `ssh -G`
+  and `~/.config/ssh-mcp/known_hosts` (`SSH_MCP_KNOWN_HOSTS` overrides the path). See the
+  «Host key» section above. The old `SSH_MCP_HOST_KEY_CHECK`, `SSHCONNECT_HOST_KEY_CHECK`
+  and `VPS_HOST_KEY_CHECK` variables are gone.
 - **SSH client config:** resolution is delegated to the local OpenSSH client —
   `ssh_connect` runs `ssh -G <host>` and uses the HostName, User, Port and IdentityFile
   it reports, so `Host`/`Match` blocks, `Include`s, wildcards, percent tokens,

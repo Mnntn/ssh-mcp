@@ -2,6 +2,7 @@ pub mod extras_tools;
 pub mod file_tools;
 pub mod group_tools;
 pub mod health_tools;
+pub mod host_key_tools;
 pub mod service_tools;
 pub mod ssh_tools;
 pub mod sync_tools;
@@ -33,6 +34,7 @@ pub(crate) fn plan_call(name: &str, args: &Map<String, Value>) -> Result<Planned
     use extras_tools::*;
     use file_tools::*;
     use health_tools::*;
+    use host_key_tools::*;
     use service_tools::*;
     use ssh_tools::*;
     use sync_tools::*;
@@ -60,6 +62,15 @@ pub(crate) fn plan_call(name: &str, args: &Map<String, Value>) -> Result<Planned
         "ssh_list_servers" => local("ssh_list_servers"),
         "ssh_connect" => local("ssh_connect"),
         "ssh_disconnect" => local("ssh_disconnect"),
+        // ADR 2.3: with a server, the call goes through that server's
+        // policy; accept and remove are refused in readonly.
+        "ssh_host_key" => {
+            let p: HostKeyParams = parse(args)?;
+            Planned {
+                server: p.server.clone().filter(|s| !s.is_empty()),
+                plan: plan_host_key(&p)?,
+            }
+        }
         "ssh_exec" => remote!(SshExecParams, ok(plan_exec)),
         // No single server: the tool checks each member of the group.
         "ssh_execute_group" => local("ssh_execute_group"),

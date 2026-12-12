@@ -38,6 +38,9 @@ pub struct HostDefaults {
     pub username: Option<String>,
     /// `IdentityFile` entries, in the order OpenSSH would try them.
     pub identity_files: Vec<PathBuf>,
+    /// `HostKeyAlias`, `UserKnownHostsFile`, `GlobalKnownHostsFile`,
+    /// `HashKnownHosts`.
+    pub known_hosts: crate::known_hosts::SshKnownHosts,
 }
 
 /// Resolve `alias` the way `ssh` itself would, by asking it: `ssh -G <alias>`
@@ -119,6 +122,16 @@ async fn ssh_g(alias: &str, config: Option<&Path>) -> HostDefaults {
             "port" => defaults.port = value.parse().ok(),
             // Repeated, most specific first; ssh -G leaves `~` unexpanded.
             "identityfile" => defaults.identity_files.push(expand_home(value)),
+            "hostkeyalias" => defaults.known_hosts.alias = Some(value.to_string()),
+            "userknownhostsfile" => {
+                defaults.known_hosts.user_files =
+                    value.split_whitespace().map(expand_home).collect()
+            }
+            "globalknownhostsfile" => {
+                defaults.known_hosts.global_files =
+                    value.split_whitespace().map(expand_home).collect()
+            }
+            "hashknownhosts" => defaults.known_hosts.hash = value == "yes",
             _ => {}
         }
     }

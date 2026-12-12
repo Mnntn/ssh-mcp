@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     sync::Arc,
 };
@@ -8,61 +7,12 @@ use std::{
 use russh::client::Handle;
 use tokio::sync::Mutex;
 
-/// How to treat the server's host key on connect.
-///
-/// Default is [`HostKeyPolicy::AcceptAny`] so existing flows keep working. Set
-/// the `SSH_MCP_HOST_KEY_CHECK` env var (or the older `SSHCONNECT_HOST_KEY_CHECK`
-/// / `VPS_HOST_KEY_CHECK`) to `tofu` (or `1`/`true`/`on`/`yes`) to enable trust-on-first-use
-/// verification against `~/.ssh-mcp/known_hosts`: the first key seen for a
-/// host is recorded, and any later mismatch refuses the connection (possible
-/// MITM).
-#[derive(Clone)]
-pub enum HostKeyPolicy {
-    AcceptAny,
-    Tofu(PathBuf),
-}
+use crate::known_hosts::HostCheck;
 
-/// Resolve the host-key policy from the environment, once per connect.
-pub fn host_key_policy() -> HostKeyPolicy {
-    let enabled = |var: &str| {
-        std::env::var(var)
-            .ok()
-            .map(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "tofu" | "1" | "true" | "on" | "yes"
-                )
-            })
-            .unwrap_or(false)
-    };
-    if enabled("SSH_MCP_HOST_KEY_CHECK")
-        || enabled("SSHCONNECT_HOST_KEY_CHECK")
-        || enabled("VPS_HOST_KEY_CHECK")
-    {
-        HostKeyPolicy::Tofu(known_hosts_path())
-    } else {
-        HostKeyPolicy::AcceptAny
-    }
-}
-
-fn known_hosts_path() -> PathBuf {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    let path = home.join(".ssh-mcp").join("known_hosts");
-    // Keep using the pins of the pre-rename `~/.ssh-connect/` directory when
-    // only that one exists.
-    let old = home.join(".ssh-connect").join("known_hosts");
-    if !path.exists() && old.exists() {
-        return old;
-    }
-    path
-}
-
-/// SSH client handler. Carries the target identity and host-key policy so
-/// `check_server_key` can do trust-on-first-use when enabled.
+/// SSH client handler. Judges the server's host key with the known_hosts
+/// files (ADR section 4); see [`HostCheck`].
 pub struct VpsClientHandler {
-    pub host: String,
-    pub port: u16,
-    pub policy: HostKeyPolicy,
+    pub check: HostCheck,
     /// Local port that receives the connections of a remote tunnel.
     pub forward_to: Option<u16>,
     /// Those connections; they end with the SSH session.
@@ -106,57 +56,7 @@ impl russh::client::Handler for VpsClientHandler {
         &mut self,
         server_public_key: &russh::keys::PublicKey,
     ) -> Result<bool, Self::Error> {
-        let path = match &self.policy {
-            HostKeyPolicy::AcceptAny => return Ok(true),
-            HostKeyPolicy::Tofu(p) => p,
-        };
-
-        // Serialize the key to its authorized_keys form for storage/comparison.
-        let key_line = match server_public_key.to_openssh() {
-            Ok(k) => k.trim().to_string(),
-            Err(_) => return Ok(false), // unencodable key — refuse rather than guess
-        };
-        let id = format!("{}:{}", self.host, self.port);
-
-        // Look for an existing pin for this host:port.
-        if let Ok(contents) = std::fs::read_to_string(path) {
-            for line in contents.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                if let Some((stored_id, stored_key)) = line.split_once(' ') {
-                    if stored_id == id {
-                        if stored_key.trim() == key_line {
-                            return Ok(true);
-                        }
-                        tracing::error!(
-                            host = %id,
-                            "host key MISMATCH — refusing connection (possible MITM). \
-                             Remove the stale line from {} if this change is expected.",
-                            path.display()
-                        );
-                        return Ok(false);
-                    }
-                }
-            }
-        }
-
-        // First time we've seen this host — learn it (TOFU).
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            let _ = writeln!(f, "{} {}", id, key_line);
-        }
-        let fp = server_public_key.fingerprint(Default::default());
-        tracing::info!(host = %id, fingerprint = %fp, "learned new host key (TOFU)");
-        Ok(true)
+        Ok(self.check.check(server_public_key))
     }
 }
 
@@ -164,10 +64,23 @@ impl russh::client::Handler for VpsClientHandler {
 /// is noticed before the next call rather than by it.
 pub const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Client config shared by all connections.
-pub fn client_config() -> Arc<russh::client::Config> {
+/// Client config of one connection. Host key types in `known` go first, so
+/// the server presents a key type that known_hosts already has, as OpenSSH
+/// does.
+pub fn client_config(known: &[russh::keys::Algorithm]) -> Arc<russh::client::Config> {
+    let mut preferred = russh::Preferred::default();
+    if !known.is_empty() {
+        use russh::keys::Algorithm;
+        let rsa = |a: &Algorithm| matches!(a, Algorithm::Rsa { .. });
+        let is_known = |a: &Algorithm| known.iter().any(|k| k == a || (rsa(k) && rsa(a)));
+        let (mut first, rest): (Vec<_>, Vec<_>) =
+            preferred.key.iter().cloned().partition(|a| is_known(a));
+        first.extend(rest);
+        preferred.key = first.into();
+    }
     Arc::new(russh::client::Config {
         keepalive_interval: Some(KEEPALIVE),
+        preferred,
         ..Default::default()
     })
 }

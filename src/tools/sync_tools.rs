@@ -557,6 +557,8 @@ mod tests {
             port: 2200,
             user: Some("from-config".into()),
             identity_files: Vec::new(),
+            known_hosts: Default::default(),
+            ssh_hint: String::new(),
         };
         let rsh = |server: &Server| {
             let t = transport(server, endpoint());
