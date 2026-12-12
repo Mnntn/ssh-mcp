@@ -120,6 +120,10 @@ pub fn decide(s: &Settings, plan: &Plan) -> Decision {
             }
             confirm_or_allow(s, &allow, plan)
         }
+        // A tunnel is not a command, so allow_patterns cannot open one (#22).
+        Mode::Restricted if plan.command.starts_with("tunnel ") && plan.class == Class::W => {
+            Decision::Deny("туннели запрещены в restricted".into())
+        }
         Mode::Restricted => match allow_check(&allow, &plan.command) {
             Ok(()) => Decision::Allow("совпадение с allow_patterns".into()),
             Err(e) => Decision::Deny(e),

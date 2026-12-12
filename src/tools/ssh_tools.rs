@@ -316,7 +316,9 @@ impl SshMcpServer {
         }
         identity_files.extend(defaults.identity_files);
 
-        let mut session = open_session(&host, port).await.map_err(internal_err)?;
+        let mut session = open_session(&host, port, None)
+            .await
+            .map_err(internal_err)?;
 
         let used = ssh_config::authenticate(
             &mut session,
