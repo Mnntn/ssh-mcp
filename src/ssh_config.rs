@@ -10,7 +10,7 @@
 //! This module supplies the two missing pieces and is used by the
 //! `ssh_connect` tool:
 //!
-//! * [`lookup`] resolves a `Host` alias to HostName/User/Port/IdentityFile by
+//! * [`lookup_with`] resolves a `Host` alias to HostName/User/Port/IdentityFile by
 //!   asking the local `ssh` for its own answer (`ssh -G`), rather than
 //!   re-implementing OpenSSH's config semantics.
 //! * [`authenticate`] runs the auth ladder — password, then each candidate
@@ -49,11 +49,13 @@ pub struct HostDefaults {
 /// Never fails: no `ssh` on PATH, or a config `ssh` refuses to load, yields
 /// the local account name and nothing else, so an explicit host/username
 /// still connects.
-pub async fn lookup(alias: &str) -> HostDefaults {
-    ssh_g(alias, None).await
+///
+/// `config` replaces the user config (`ssh -F`); `None` uses the default.
+pub async fn lookup_with(alias: &str, config: Option<&Path>) -> HostDefaults {
+    ssh_g(alias, config).await
 }
 
-/// [`lookup`] against an explicit config file (`ssh -G -F <path>`).
+/// [`lookup_with`] against an explicit config file (`ssh -G -F <path>`).
 #[cfg(test)]
 pub async fn lookup_in(alias: &str, path: &Path) -> HostDefaults {
     ssh_g(alias, Some(path)).await

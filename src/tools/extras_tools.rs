@@ -7,11 +7,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::server::SshMcpServer;
-use crate::state::exec_command;
-
-fn internal_err(msg: impl ToString) -> ErrorData {
-    ErrorData::internal_error(msg.to_string(), None)
-}
 
 fn invalid_err(msg: impl ToString) -> ErrorData {
     ErrorData::invalid_params(msg.to_string(), None)
@@ -26,8 +21,10 @@ fn default_lines_50() -> u32 {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct DockerParams {
-    /// Active connection ID from ssh_connect
-    connection_id: String,
+    /// Server name from ssh_list_servers (inventory server or ~/.ssh/config
+    /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
+    #[serde(alias = "connectionId")]
+    server: String,
     /// Action: ps | start | stop | restart | logs | exec | pull | inspect
     action: String,
     /// Container name or ID (required for most actions)
@@ -58,10 +55,6 @@ impl SshMcpServer {
         &self,
         Parameters(params): Parameters<DockerParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let conn_arc = self.pool.get(&params.connection_id).await.ok_or_else(|| {
-            invalid_err(format!("No active connection: '{}'", params.connection_id))
-        })?;
-
         let sudo = if params.sudo { "sudo " } else { "" };
 
         let require_container = || {
@@ -104,10 +97,7 @@ impl SshMcpServer {
             60_000
         });
 
-        let mut conn = conn_arc.lock().await;
-        let (exit_code, stdout, stderr) = exec_command(&mut conn.handle, &cmd, timeout_ms)
-            .await
-            .map_err(|e| internal_err(e.to_string()))?;
+        let (exit_code, stdout, stderr) = self.exec(&params.server, &cmd, timeout_ms).await?;
 
         Ok(CallToolResult::success(vec![Content::text(format!(
             "exit_code: {}\n{}{}",

@@ -7,15 +7,91 @@
 - убрали Telnet, Serial, инструменты для сетевого оборудования и ненужные серверные инструменты (nginx, certbot, ufw, mysql, redis, обновление пакетов, деплой сайта);
 - переименовали крейт, бинарник и префикс переменных окружения (`SSHCONNECT_` → `SSH_MCP_`).
 
+- инструменты принимают имя сервера из инвентаря или `~/.ssh/config`, соединение открывается само при первом вызове (раздел «Инвентарь серверов» ниже).
+
 Что ещё планируем (план в issues репозитория):
 
-- имя сервера работает как ID соединения, сервер подключается сам при первом вызове;
 - политика `readonly` и `restricted`, журнал аудита, строгая проверка host key по умолчанию;
 - переносим из mcp-ssh-manager туннели, группы серверов, сессии с состоянием, Postgres и rsync.
 
 Замер 11.12.2026 на macOS arm64: процесс-владелец с открытым соединением занимает 10,7 МБ RSS, прокси брокера 9,6 МБ. Node-версия mcp-ssh-manager 3.7.0 на той же работе заняла 93,2 МБ.
 
 Папка `reference/mcp-ssh-manager-3.7.0/` содержит исходник mcp-ssh-manager (MIT). По нему мы переносим недостающие инструменты.
+
+## Инвентарь серверов
+
+Решения описаны в [ADR 0001](docs/adr/0001-inventory-policy-hostkeys.md), раздел 1.
+
+Файл: `~/.config/ssh-mcp/servers.toml`. Переменная `SSH_MCP_INVENTORY` задаёт другой путь. Файл читает только процесс-владелец брокера. Владелец перечитывает файл, когда меняются время изменения или размер. Если файла нет, работают только алиасы из `~/.ssh/config` с настройками по умолчанию.
+
+```toml
+version = 1
+
+# Для алиасов из ~/.ssh/config, которых нет в [servers], и для разовых ssh_connect.
+[defaults]
+mode = "readonly"        # unrestricted | readonly | restricted
+confirm = "never"        # never | writes
+host_key = "strict"      # strict | accept-new | accept-any
+audit = true
+
+[audit]
+path = "~/.local/state/ssh-mcp/audit.jsonl"
+
+[servers.prod-1]
+description = "k3s control plane, Postgres primary"
+groups = ["prod", "k3s"]
+mode = "unrestricted"
+confirm = "writes"
+allow_patterns = ['^kubectl (get|describe|logs)( |$)']
+deny_patterns = ['(?i)\bdrop\s+(table|database|schema)\b']
+
+[servers.vault-1]
+ssh_alias = "vault"      # имя в ~/.ssh/config, если оно другое
+mode = "restricted"
+allow_patterns = ['^vault status$']
+
+[servers.home]
+host = "192.168.1.10"    # иначе адрес берётся из ssh -G
+user = "admin"
+mode = "unrestricted"
+host_key = "accept-new"
+```
+
+Поля сервера:
+
+| Поле | По умолчанию | Значение |
+| --- | --- | --- |
+| `servers.<имя>` | — | Имя сервера: `a-z`, `0-9`, `.`, `_`, `-`. Не начинается с `adhoc-` |
+| `ssh_alias` | имя сервера | Что передать в `ssh -G` |
+| `host`, `port`, `user` | из `ssh -G` | Замена адреса, порта и пользователя |
+| `identity_file` | из `ssh -G` | Ключ, который пробуется первым |
+| `use_agent` | `true` | Предлагать ключи из ssh-agent |
+| `description`, `groups` | пусто | Показываются в `ssh_list_servers` |
+| `mode`, `confirm`, `audit` | из `[defaults]` | Политика (#18) |
+| `allow_patterns`, `deny_patterns` | `[]` | Regex для политики (#18) |
+| `host_key` | `strict` | Проверка host key (#19) |
+
+Сейчас ssh-mcp только разбирает и показывает `mode`, `confirm`, `allow_patterns`, `deny_patterns`, `audit` и `host_key`. Политику, журнал аудита и проверку host key добавят #18 и #19.
+
+Правила загрузки:
+
+- Если файл не разбирается, владелец отказывает во всех вызовах по имени. Ошибка называет файл, строку и причину. Старую версию файла владелец не использует.
+- Поля `password` и `passphrase` запрещены во всём файле. Пароль и парольную фразу владелец берёт из переменных `SSH_MCP_<ИМЯ>_PASSWORD` и `SSH_MCP_<ИМЯ>_PASSPHRASE`. `<ИМЯ>` — имя сервера в верхнем регистре, другие символы заменены на `_`.
+- Неизвестное поле, неизвестный режим или неверный regex ломают только этот сервер. Вызовы к нему получают отказ с причиной, остальные серверы работают.
+- Если текущий пользователь может записать файл или его каталог, `ssh_list_servers` показывает предупреждение.
+
+Параметр `server` есть у всех инструментов. Старое имя `connectionId` пока тоже работает. ssh-mcp ищет значение в таком порядке:
+
+1. разовое соединение `adhoc-…` от `ssh_connect`;
+2. сервер из инвентаря;
+3. алиас из `Host` в `~/.ssh/config` и включённых через `Include` файлах, без шаблонов с `*`, `?`, `!`;
+4. иначе ошибка со списком известных имён.
+
+Соединение открывается само при первом вызове. Параллельные вызовы к одному имени ждут одно подключение. Keepalive отправляется раз в 30 секунд. Если соединение закрыто или канал не открылся, ssh-mcp подключается заново и повторяет вызов один раз. Если соединение оборвалось после отправки команды, повтора нет: команда могла выполниться, и инструмент возвращает ошибку «результат неизвестен».
+
+`ssh_connect` нужен только для хостов, которых нет в конфиге. Он возвращает ID с префиксом `adhoc-`. Если адрес и порт совпадают с сервером из инвентаря, `ssh_connect` отказывает и называет имя этого сервера.
+
+`ssh_list_servers` показывает имя, источник, адрес, пользователя, описание, группы, поля политики, состояние соединения и ошибку конфигурации. Секретов в ответе нет.
 
 Ниже — README оригинала, сокращённый под оставшиеся инструменты.
 
@@ -39,13 +115,14 @@ toolchain required to run them.
 
 ## Tools
 
-- **SSH:** `ssh_connect`, `ssh_exec`, `ssh_upload_file`, `ssh_download_file`,
+- **SSH:** `ssh_list_servers`, `ssh_connect`, `ssh_exec`, `ssh_upload_file`, `ssh_download_file`,
   `ssh_list_files`, `ssh_disconnect`
 - **Server administration:** `vps_system_stats`, `vps_logs`, `vps_process`,
   `vps_file_read`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`,
   `vps_health_check`
 
-Connect first with `ssh_connect`, then pass the returned connection id to the other tools.
+Pass a server name (see `ssh_list_servers`) as `server` to any tool; the connection opens on
+first use. `ssh_connect` is only for one-off hosts that are not configured.
 
 On timeout, `ssh_exec` (and the `vps_*`/`ubuntu_*` tools) return an error and make a
 best-effort attempt to terminate the remote command. The attempt is not guaranteed —
@@ -142,7 +219,10 @@ correctly (and clears a stale socket).
 cargo test --bin ssh-mcp
 ```
 
-Unit tests cover `ssh -G` alias resolution and the legacy SSH algorithm set. Protocol and
+Unit tests cover `ssh -G` alias resolution, inventory parsing, name resolution, the
+single-flight connection pool and the one-off connection check. Auto-connect, reconnect
+after a dropped connection and the no-retry rule run against an in-process SSH server on
+127.0.0.1. Protocol and
 broker behavior are checked by sending an `initialize` + `tools/list` sequence to the
 binary and by running two instances to confirm owner/proxy election.
 
