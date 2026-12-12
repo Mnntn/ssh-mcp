@@ -4,3 +4,70 @@ pub mod health_tools;
 pub mod service_tools;
 pub mod ssh_tools;
 pub mod system_tools;
+
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
+
+use crate::policy::{Class, Plan};
+
+/// A tool call as the policy sees it: the server it goes to (none for local
+/// tools) and its plan.
+#[derive(Debug, Clone)]
+pub(crate) struct Planned {
+    pub server: Option<String>,
+    pub plan: Plan,
+}
+
+fn parse<T: DeserializeOwned>(args: &Map<String, Value>) -> Result<T, String> {
+    serde_json::from_value(Value::Object(args.clone()))
+        .map_err(|e| format!("invalid arguments: {e}"))
+}
+
+/// Plan one `tools/call` (ADR 2.1). The tools call the same plan functions,
+/// so the checked command is the command that runs. An unknown tool is an
+/// error: a tool without a plan must not run unchecked.
+pub(crate) fn plan_call(name: &str, args: &Map<String, Value>) -> Result<Planned, String> {
+    use extras_tools::*;
+    use file_tools::*;
+    use health_tools::*;
+    use service_tools::*;
+    use ssh_tools::*;
+    use system_tools::*;
+
+    let local = |what: &str| Planned {
+        server: None,
+        plan: Plan::new(Class::L, None, what),
+    };
+    macro_rules! remote {
+        ($ty:ty, $plan:expr) => {{
+            let p: $ty = parse(args)?;
+            Planned {
+                server: Some(p.server.clone()),
+                plan: $plan(&p)?,
+            }
+        }};
+    }
+    fn ok<T>(f: impl Fn(&T) -> Plan) -> impl Fn(&T) -> Result<Plan, String> {
+        move |p| Ok(f(p))
+    }
+
+    Ok(match name {
+        "ssh_list_servers" => local("ssh_list_servers"),
+        "ssh_connect" => local("ssh_connect"),
+        "ssh_disconnect" => local("ssh_disconnect"),
+        "ssh_exec" => remote!(SshExecParams, ok(plan_exec)),
+        "ssh_upload_file" => remote!(SshUploadParams, ok(plan_upload)),
+        "ssh_download_file" => remote!(SshDownloadParams, ok(plan_download)),
+        "ssh_list_files" => remote!(SshListParams, ok(plan_list)),
+        "vps_system_stats" => remote!(SystemStatsParams, ok(plan_system_stats)),
+        "vps_logs" => remote!(LogsParams, plan_logs),
+        "vps_process" => remote!(ProcessParams, plan_process),
+        "vps_file_read" => remote!(FileReadParams, ok(plan_file_read)),
+        "vps_file_ops" => remote!(FileOpsParams, plan_file_ops),
+        "vps_cron" => remote!(CronParams, plan_cron),
+        "vps_docker" => remote!(DockerParams, plan_docker),
+        "vps_health_check" => remote!(HealthCheckParams, plan_health),
+        "ubuntu_service_control" => remote!(ServiceControlParams, plan_service_control),
+        other => return Err(format!("unknown tool '{other}'")),
+    })
+}

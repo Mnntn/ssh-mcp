@@ -6,10 +6,15 @@ use rmcp::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde_json::{json, Value};
+
 use russh_sftp::client::SftpSession;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+use crate::audit::AuditLog;
+use crate::confirm::{self, Outcome};
 use crate::inventory::{self, InventoryStore, LoadState, Resolved, Server, ADHOC_PREFIX};
+use crate::policy::{self, Decision, Settings};
 use crate::ssh_config::{self, Credentials, HostDefaults};
 use crate::state::{
     client_config, exec_command, host_key_policy, ConnectionPool, ExecError, SshConnection,
@@ -25,8 +30,10 @@ use crate::state::{
 #[derive(Clone)]
 pub enum ServerRole {
     Owner,
+    /// Forwards to the owner. The cell receives this process's stdio peer, so
+    /// the owner's confirmation requests reach the human (ADR 3.3).
     #[cfg(any(windows, unix))]
-    Proxy(rmcp::Peer<rmcp::RoleClient>),
+    Proxy(rmcp::Peer<rmcp::RoleClient>, crate::broker::StdioPeer),
 }
 
 /// The MCP server struct. Must be Clone — every field is Arc-backed.
@@ -43,6 +50,8 @@ pub struct SshMcpServer {
     /// `ssh -G`; tests set a file of their own (`ssh -F`).
     pub ssh_config: Option<PathBuf>,
     pub role: ServerRole,
+    /// Audit log writer, shared by every instance of the owner.
+    pub audit: Arc<AuditLog>,
     pub(crate) tool_router: ToolRouter<SshMcpServer>,
 }
 
@@ -68,6 +77,7 @@ impl SshMcpServer {
             inventory: Arc::new(InventoryStore::new(inventory)),
             ssh_config,
             role: ServerRole::Owner,
+            audit: Arc::new(AuditLog::default()),
             tool_router: Self::build_router(),
         }
     }
@@ -75,12 +85,13 @@ impl SshMcpServer {
     /// Build a Proxy server that forwards tool calls to the broker owner over
     /// the given client peer. Local state stays empty (unused).
     #[cfg(any(windows, unix))]
-    pub fn new_proxy(peer: rmcp::Peer<rmcp::RoleClient>) -> Self {
+    pub fn new_proxy(peer: rmcp::Peer<rmcp::RoleClient>, stdio: crate::broker::StdioPeer) -> Self {
         Self {
             pool: ConnectionPool::new(),
             inventory: Arc::new(InventoryStore::new(InventoryStore::default_path())),
             ssh_config: None,
-            role: ServerRole::Proxy(peer),
+            role: ServerRole::Proxy(peer, stdio),
+            audit: Arc::new(AuditLog::default()),
             tool_router: Self::build_router(),
         }
     }
@@ -258,7 +269,10 @@ impl SshMcpServer {
         loop {
             let (conn, mut guard) = self.checked_connection(&target).await?;
             match exec_command(&mut guard.handle, command, timeout_ms).await {
-                Ok(out) => return Ok(out),
+                Ok(out) => {
+                    let _ = LAST_EXIT.try_with(|c| c.set(Some(out.0)));
+                    return Ok(out);
+                }
                 Err(ExecError::NotSent(e)) => {
                     drop(guard);
                     self.pool.evict(key, &conn).await;
@@ -333,6 +347,185 @@ impl SshMcpServer {
     }
 }
 
+tokio::task_local! {
+    /// Exit code of the last command a tool ran in this call, for the audit
+    /// `result` line.
+    static LAST_EXIT: std::cell::Cell<Option<i32>>;
+}
+
+/// Where a call goes and the settings that apply to it.
+struct Target {
+    settings: Settings,
+    source: &'static str,
+    audit: bool,
+}
+
+impl SshMcpServer {
+    /// Audit log path: `[audit].path` of the inventory, else the default.
+    pub(crate) fn audit_path(&self, state: &LoadState) -> PathBuf {
+        match state {
+            LoadState::Loaded(inv) => inv
+                .audit
+                .path
+                .as_deref()
+                .map(inventory::expand_home)
+                .unwrap_or_else(crate::audit::default_path),
+            _ => crate::audit::default_path(),
+        }
+    }
+
+    /// Policy settings of a resolved server.
+    fn target_of(&self, resolved: &Resolved, state: &LoadState) -> Result<Target, String> {
+        Ok(match resolved {
+            Resolved::Named(s) => Target {
+                settings: Settings {
+                    server: s.name.clone(),
+                    mode: s.mode,
+                    confirm: s.confirm,
+                    allow: s.allow_patterns.clone(),
+                    deny: s.deny_patterns.clone(),
+                },
+                source: s.source.as_str(),
+                audit: s.audit,
+            },
+            // ADR 1.7: one-off connections get [defaults].
+            Resolved::Adhoc(id) => {
+                let d = state.defaults().ok_or_else(|| {
+                    "server inventory is broken, so the [defaults] of one-off connections are \
+                     unknown; fix the file first"
+                        .to_string()
+                })?;
+                Target {
+                    settings: Settings {
+                        server: id.clone(),
+                        mode: d.mode,
+                        confirm: d.confirm,
+                        allow: Vec::new(),
+                        deny: Vec::new(),
+                    },
+                    source: "adhoc",
+                    audit: d.audit,
+                }
+            }
+        })
+    }
+
+    /// The owner's `tools/call` with the policy in front (ADR 2.5):
+    /// plan, resolve, decide, confirm, audit `decision`, run, audit `result`.
+    pub(crate) async fn guarded_call(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let args = request.arguments.clone().unwrap_or_default();
+        let planned = crate::tools::plan_call(&request.name, &args).map_err(invalid_err)?;
+        let Some(server) = planned.server else {
+            // Local tools do not reach a server.
+            let tcc = ToolCallContext::new(self, request, context);
+            return self.tool_router.call(tcc).await;
+        };
+        let plan = planned.plan;
+
+        let resolved = self.resolve(&server).await?;
+        let state = self.inventory.current();
+        let target = self.target_of(&resolved, &state).map_err(invalid_err)?;
+        let s = &target.settings;
+
+        let id = confirm::request_id();
+        let mut confirm_info = Value::Null;
+        let (decision, reason) = match policy::decide(s, &plan) {
+            Decision::Allow(r) => ("allow", r),
+            Decision::Deny(r) => ("deny", r),
+            Decision::Ask(r) => {
+                let msg = policy::confirm_message(s, &request.name, &plan, &r, &id);
+                let (outcome, ms) = confirm::ask(&context.peer, msg, confirm::TIMEOUT).await;
+                confirm_info = json!({"result": outcome.result(), "ms": ms});
+                if outcome == Outcome::Accepted {
+                    ("confirmed", r)
+                } else {
+                    (outcome.decision(), format!("{r}; {}", outcome.refusal()))
+                }
+            }
+        };
+
+        let audit_path = self.audit_path(&state);
+        if target.audit {
+            let mut masked = crate::audit::mask_args(&Value::Object(args.clone()));
+            if let Some(o) = masked.as_object_mut() {
+                for k in ["server", "connectionId", "command"] {
+                    o.remove(k);
+                }
+            }
+            let client = context.peer.peer_info().map(|i| i.client_info.name.clone());
+            let record = json!({
+                "id": id,
+                "ts": crate::audit::now(),
+                "phase": "decision",
+                "server": s.server,
+                "source": target.source,
+                "tool": request.name,
+                "action": plan.action,
+                "class": plan.class.as_str(),
+                "mode": s.mode.as_str(),
+                "command": crate::audit::mask_text(&plan.command),
+                "args": masked,
+                "decision": decision,
+                "reason": reason,
+                "confirm": confirm_info,
+                "client": client,
+                "pid": std::process::id(),
+            });
+            if let Value::Object(o) = record {
+                self.audit.write(&audit_path, &o);
+            }
+        }
+
+        if !matches!(decision, "allow" | "confirmed") {
+            return Ok(CallToolResult::error(vec![Content::text(format!(
+                "policy: {} ({}): {reason}",
+                s.server,
+                s.mode.as_str()
+            ))]));
+        }
+
+        let start = std::time::Instant::now();
+        let tcc = ToolCallContext::new(self, request, context);
+        let (result, exit) = LAST_EXIT
+            .scope(std::cell::Cell::new(None), async {
+                let r = self.tool_router.call(tcc).await;
+                (r, LAST_EXIT.with(|c| c.get()))
+            })
+            .await;
+
+        if target.audit {
+            let error = match &result {
+                Err(e) => Some(e.message.to_string()),
+                Ok(r) if r.is_error == Some(true) => Some(
+                    r.content
+                        .iter()
+                        .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                Ok(_) => None,
+            };
+            let record = json!({
+                "id": id,
+                "ts": crate::audit::now(),
+                "phase": "result",
+                "server": s.server,
+                "exit_code": exit,
+                "duration_ms": start.elapsed().as_millis() as u64,
+                "error": error.map(|e| crate::audit::mask_text(&e)),
+            });
+            if let Value::Object(o) = record {
+                self.audit.write(&audit_path, &o);
+            }
+        }
+        result
+    }
+}
+
 fn target_key(target: &Resolved) -> &str {
     match target {
         Resolved::Adhoc(id) => id,
@@ -395,14 +588,15 @@ impl ServerHandler for SshMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         match &self.role {
-            ServerRole::Owner => {
-                let tcc = ToolCallContext::new(self, request, context);
-                self.tool_router.call(tcc).await
-            }
+            ServerRole::Owner => self.guarded_call(request, context).await,
             #[cfg(any(windows, unix))]
-            ServerRole::Proxy(peer) => peer.call_tool(request).await.map_err(|e| {
-                ErrorData::internal_error(format!("broker proxy call failed: {e}"), None)
-            }),
+            ServerRole::Proxy(peer, stdio) => {
+                // The stdio client is the one this call came from.
+                let _ = stdio.set(context.peer.clone());
+                peer.call_tool(request).await.map_err(|e| {
+                    ErrorData::internal_error(format!("broker proxy call failed: {e}"), None)
+                })
+            }
         }
     }
 
@@ -447,7 +641,7 @@ pub(crate) mod tests {
     #[derive(Clone, Default)]
     pub(crate) struct Counters {
         pub(crate) conns: Arc<AtomicUsize>,
-        execs: Arc<AtomicUsize>,
+        pub(crate) execs: Arc<AtomicUsize>,
         handles: Arc<std::sync::Mutex<Vec<russh::server::Handle>>>,
     }
 
@@ -658,5 +852,442 @@ pub(crate) mod tests {
         assert!(!text.contains("other-name"), "{text}");
         assert!(text.contains("itest-addr"));
         std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod policy_tests {
+    //! The policy end to end: an in-process SSH server on 127.0.0.1, the
+    //! owner, and an MCP client that talks to it directly or through a
+    //! broker proxy over a Unix socket in a temporary directory (ADR 2.5).
+    //! The same cases run on both paths.
+
+    use super::tests::{start_server, Counters};
+    use super::*;
+    use rmcp::model::{CreateElicitationRequestParams, CreateElicitationResult, ElicitationAction};
+    use rmcp::service::RunningService;
+    use rmcp::{ClientHandler, RoleClient, ServiceExt};
+    use std::sync::atomic::Ordering;
+
+    /// MCP client of the test. `answer: None` means no elicitation support.
+    #[derive(Clone)]
+    struct Human {
+        answer: Option<ElicitationAction>,
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ClientHandler for Human {
+        fn get_info(&self) -> rmcp::model::ClientInfo {
+            let mut caps = ClientCapabilities::default();
+            if self.answer.is_some() {
+                caps.elicitation = Some(ElicitationCapability {
+                    form: Some(FormElicitationCapability::default()),
+                    url: None,
+                });
+            }
+            InitializeRequestParams::new(caps, Implementation::new("human", "0"))
+        }
+
+        async fn create_elicitation(
+            &self,
+            request: CreateElicitationRequestParams,
+            _context: RequestContext<RoleClient>,
+        ) -> Result<CreateElicitationResult, ErrorData> {
+            if let CreateElicitationRequestParams::FormElicitationParams { message, .. } = request {
+                self.asked.lock().unwrap().push(message);
+            }
+            Ok(CreateElicitationResult::new(
+                self.answer.clone().unwrap_or(ElicitationAction::Decline),
+            ))
+        }
+    }
+
+    struct Rig {
+        dir: PathBuf,
+        counters: Counters,
+        owner: SshMcpServer,
+        audit: PathBuf,
+        _keep: Vec<RunningService<RoleServer, SshMcpServer>>,
+    }
+
+    /// Servers of the test inventory, all at the in-process SSH server.
+    const SERVERS: &str = r#"
+[servers.ro]
+mode = "readonly"
+deny_patterns = ['^cat /etc/shadow']
+
+[servers.rs]
+mode = "restricted"
+allow_patterns = ['^uptime$', "^systemctl (status|restart) 'app'$"]
+deny_patterns = ['restart']
+
+[servers.uw]
+mode = "unrestricted"
+confirm = "writes"
+allow_patterns = ['^uptime$']
+deny_patterns = ['(?i)drop\s+database']
+
+[servers.un]
+mode = "unrestricted"
+confirm = "never"
+deny_patterns = ['^rm -rf /$']
+
+[servers.bad]
+mode = "restricted"
+allow_patterns = ['^ls(']
+"#;
+
+    async fn rig(tag: &str) -> Rig {
+        let (port, counters) = start_server().await;
+        let dir = std::env::temp_dir().join(format!(
+            "smt-{tag}-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audit = dir.join("audit").join("audit.jsonl");
+        let mut text = format!("[audit]\npath = {:?}\n", audit.display().to_string());
+        for block in SERVERS
+            .split("\n[servers.")
+            .filter(|b| !b.trim().is_empty())
+        {
+            let (name, body) = block.split_once(']').unwrap();
+            text.push_str(&format!(
+                "\n[servers.{name}]\nhost = \"127.0.0.1\"\nport = {port}\nuser = \"tester\"\nuse_agent = false{body}"
+            ));
+            std::env::set_var(
+                format!("SSH_MCP_{}_PASSWORD", inventory::env_stem(name)),
+                "pw",
+            );
+        }
+        let inv = dir.join("servers.toml");
+        std::fs::write(&inv, text).unwrap();
+        let cfg = dir.join("ssh_config");
+        std::fs::write(&cfg, "").unwrap();
+        let owner = SshMcpServer::with_paths(inv, Some(cfg));
+        Rig {
+            dir,
+            counters,
+            owner,
+            audit,
+            _keep: Vec::new(),
+        }
+    }
+
+    /// A client connected straight to the owner.
+    async fn direct(rig: &mut Rig, human: Human) -> RunningService<RoleClient, Human> {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let owner = rig.owner.clone();
+        let server = tokio::spawn(async move { owner.serve(a).await.unwrap() });
+        let client = human.serve(b).await.unwrap();
+        rig._keep.push(server.await.unwrap());
+        client
+    }
+
+    /// A client connected to a broker proxy, which talks to the owner over a
+    /// Unix socket.
+    async fn via_proxy(rig: &mut Rig, human: Human) -> RunningService<RoleClient, Human> {
+        let sock = rig.dir.join("b.sock");
+        if !sock.exists() {
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            tokio::spawn(crate::broker::serve_owner(
+                crate::broker::OwnerListener(listener),
+                rig.owner.clone(),
+            ));
+        }
+        let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let (peer, stdio) = crate::broker::handshake_client(stream).await.unwrap();
+        let proxy = SshMcpServer::new_proxy(peer, stdio);
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(async move { proxy.serve(a).await.unwrap() });
+        let client = human.serve(b).await.unwrap();
+        rig._keep.push(server.await.unwrap());
+        client
+    }
+
+    fn human(answer: Option<ElicitationAction>) -> Human {
+        Human {
+            answer,
+            asked: Default::default(),
+        }
+    }
+
+    /// Call a tool; `Ok(text)` when it ran, `Err(text)` when refused or failed.
+    async fn call(
+        c: &RunningService<RoleClient, Human>,
+        tool: &'static str,
+        args: Value,
+    ) -> Result<String, String> {
+        let req =
+            CallToolRequestParams::new(tool).with_arguments(args.as_object().unwrap().clone());
+        match c.peer().call_tool(req).await {
+            Ok(r) => {
+                let text: String = r
+                    .content
+                    .iter()
+                    .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+                    .collect();
+                if r.is_error == Some(true) {
+                    Err(text)
+                } else {
+                    Ok(text)
+                }
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn exec(server: &str, command: &str) -> Value {
+        json!({"server": server, "command": command})
+    }
+
+    fn execs(rig: &Rig) -> usize {
+        rig.counters.execs.load(Ordering::SeqCst)
+    }
+
+    fn audit_lines(rig: &Rig) -> Vec<Value> {
+        std::fs::read_to_string(&rig.audit)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// The cases that must hold on both paths.
+    async fn policy_cases(rig: &mut Rig, proxied: bool) {
+        async fn connect(
+            rig: &mut Rig,
+            h: Human,
+            proxied: bool,
+        ) -> RunningService<RoleClient, Human> {
+            if proxied {
+                via_proxy(rig, h).await
+            } else {
+                direct(rig, h).await
+            }
+        }
+        let yes = human(Some(ElicitationAction::Accept));
+        let c = connect(rig, yes.clone(), proxied).await;
+
+        // readonly: reads and harmless commands run; writes and the denylist do not.
+        let before = execs(rig);
+        let e = call(&c, "ssh_exec", exec("ro", "touch /tmp/ssh-mcp-test-x"))
+            .await
+            .unwrap_err();
+        assert!(e.starts_with("policy: ro (readonly):"), "{e}");
+        let e = call(
+            &c,
+            "ubuntu_service_control",
+            json!({"server": "ro", "service": "app", "action": "restart"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("readonly"), "{e}");
+        let e = call(&c, "ssh_exec", exec("ro", "cat /etc/shadow"))
+            .await
+            .unwrap_err();
+        assert!(e.contains("deny_patterns"), "{e}");
+        assert_eq!(execs(rig), before, "refused before reaching the server");
+        assert_eq!(
+            call(&c, "ssh_exec", exec("ro", "uptime")).await.unwrap(),
+            "exit_code: 0\nstdout:\nuptime\nstderr:\n"
+        );
+        let out = call(
+            &c,
+            "ubuntu_service_control",
+            json!({"server": "ro", "service": "app", "action": "status", "sudo": false}),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("systemctl status 'app'"), "{out}");
+
+        // restricted: allow list, deny wins, substitution never passes.
+        assert!(call(&c, "ssh_exec", exec("rs", "uptime")).await.is_ok());
+        let e = call(&c, "ssh_exec", exec("rs", "ls")).await.unwrap_err();
+        assert!(e.contains("allow_patterns"), "{e}");
+        let e = call(
+            &c,
+            "ubuntu_service_control",
+            json!({"server": "rs", "service": "app", "action": "restart", "sudo": false}),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("deny_patterns"), "{e}");
+        assert!(call(
+            &c,
+            "ubuntu_service_control",
+            json!({"server": "rs", "service": "app", "action": "status", "sudo": false})
+        )
+        .await
+        .is_ok());
+        assert!(call(&c, "ssh_exec", exec("rs", "uptime; rm -rf /"))
+            .await
+            .is_err());
+
+        // unrestricted + confirm=never: runs without asking; deny still refuses.
+        assert!(call(&c, "ssh_exec", exec("un", "rm -rf /tmp/x"))
+            .await
+            .is_ok());
+        assert!(call(&c, "ssh_exec", exec("un", "rm -rf /")).await.is_err());
+        assert!(
+            yes.asked.lock().unwrap().is_empty(),
+            "confirm=never never asks"
+        );
+
+        // unrestricted + confirm=writes: allow runs, the rest is asked.
+        assert!(call(&c, "ssh_exec", exec("uw", "uptime")).await.is_ok());
+        assert!(yes.asked.lock().unwrap().is_empty());
+        let out = call(&c, "ssh_exec", exec("uw", "echo hi")).await.unwrap();
+        assert!(out.contains("echo hi"), "{out}");
+        let asked = yes.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert!(
+            asked[0]
+                .starts_with("[ssh-mcp] uw (unrestricted, confirm=writes)\nssh_exec: echo hi\n"),
+            "{}",
+            asked[0]
+        );
+        let e = call(&c, "ssh_exec", exec("uw", "psql -c 'DROP DATABASE x'"))
+            .await
+            .unwrap_err();
+        assert!(e.contains("deny_patterns"), "{e}");
+        assert_eq!(yes.asked.lock().unwrap().len(), 1, "deny is not asked");
+
+        let no = connect(rig, human(Some(ElicitationAction::Decline)), proxied).await;
+        let before = execs(rig);
+        let e = call(&no, "ssh_exec", exec("uw", "echo hi"))
+            .await
+            .unwrap_err();
+        assert!(e.contains("отклонил"), "{e}");
+        let cancel = connect(rig, human(Some(ElicitationAction::Cancel)), proxied).await;
+        let e = call(&cancel, "ssh_exec", exec("uw", "echo hi"))
+            .await
+            .unwrap_err();
+        assert!(e.contains("отменено"), "{e}");
+        let mute = connect(rig, human(None), proxied).await;
+        let e = call(&mute, "ssh_exec", exec("uw", "echo hi"))
+            .await
+            .unwrap_err();
+        assert!(e.contains("не поддерживает подтверждение"), "{e}");
+        // Without elicitation, confirm=never servers still work.
+        assert!(call(&mute, "ssh_exec", exec("un", "echo hi")).await.is_ok());
+        assert_eq!(execs(rig), before + 1, "only the confirm=never call ran");
+
+        // A broken regex refuses the server.
+        let e = call(&c, "ssh_exec", exec("bad", "ls")).await.unwrap_err();
+        assert!(e.contains("invalid inventory entry"), "{e}");
+
+        // Bad parameters are refused before planning reaches the server.
+        let e = call(
+            &c,
+            "vps_logs",
+            json!({"server": "un", "service": "journalctl", "unit": "x; touch /tmp/p"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("unit"), "{e}");
+    }
+
+    async fn check_audit(rig: &Rig) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&rig.audit).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let lines = audit_lines(rig);
+        let decisions: Vec<&Value> = lines.iter().filter(|l| l["phase"] == "decision").collect();
+        for want in [
+            "allow",
+            "deny",
+            "confirmed",
+            "declined",
+            "cancelled",
+            "unsupported",
+        ] {
+            assert!(
+                decisions.iter().any(|d| d["decision"] == want),
+                "no {want} in {decisions:?}"
+            );
+        }
+        // Every allowed decision has a result line with the same id and exit code.
+        for d in decisions
+            .iter()
+            .filter(|d| d["decision"] == "allow" || d["decision"] == "confirmed")
+        {
+            let r = lines
+                .iter()
+                .find(|l| l["phase"] == "result" && l["id"] == d["id"])
+                .unwrap();
+            assert_eq!(r["exit_code"], 0, "{r}");
+        }
+        // Refused calls have no result line.
+        for d in decisions.iter().filter(|d| d["decision"] == "deny") {
+            assert!(!lines
+                .iter()
+                .any(|l| l["phase"] == "result" && l["id"] == d["id"]));
+        }
+        let restart = decisions
+            .iter()
+            .find(|d| {
+                d["tool"] == "ubuntu_service_control"
+                    && d["server"] == "rs"
+                    && d["action"] == "restart"
+            })
+            .unwrap();
+        assert_eq!(restart["command"], "systemctl restart 'app'");
+        assert_eq!(restart["class"], "W");
+        assert_eq!(restart["mode"], "restricted");
+        let confirmed = decisions
+            .iter()
+            .find(|d| d["decision"] == "confirmed")
+            .unwrap();
+        assert_eq!(confirmed["confirm"]["result"], "accept");
+    }
+
+    #[tokio::test]
+    async fn policy_direct() {
+        let mut rig = rig("d").await;
+        policy_cases(&mut rig, false).await;
+        check_audit(&rig).await;
+        std::fs::remove_dir_all(&rig.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn policy_through_the_broker_proxy() {
+        let mut rig = rig("p").await;
+        policy_cases(&mut rig, true).await;
+        check_audit(&rig).await;
+        let lines = audit_lines(&rig);
+        assert!(lines.iter().any(|l| l["client"] == "ssh-mcp-proxy"));
+        std::fs::remove_dir_all(&rig.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn secrets_stay_out_of_the_audit_log() {
+        let mut rig = rig("s").await;
+        let c = direct(&mut rig, human(None)).await;
+        call(
+            &c,
+            "ssh_exec",
+            exec("un", "PGPASSWORD=hunter2 psql -c 'select 1'"),
+        )
+        .await
+        .unwrap();
+        let text = std::fs::read_to_string(&rig.audit).unwrap();
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(text.contains("PGPASSWORD=***"), "{text}");
+        std::fs::remove_dir_all(&rig.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn audit_off_writes_nothing() {
+        let mut rig = rig("o").await;
+        let inv = std::fs::read_to_string(rig.owner.inventory.path()).unwrap();
+        std::fs::write(
+            rig.owner.inventory.path(),
+            inv.replace("confirm = \"never\"", "confirm = \"never\"\naudit = false"),
+        )
+        .unwrap();
+        let c = direct(&mut rig, human(None)).await;
+        call(&c, "ssh_exec", exec("un", "uptime")).await.unwrap();
+        assert!(!rig.audit.exists());
+        std::fs::remove_dir_all(&rig.dir).ok();
     }
 }

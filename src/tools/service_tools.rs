@@ -6,6 +6,7 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::policy::{shell_quote, Class, Plan};
 use crate::server::SshMcpServer;
 
 fn invalid_err(msg: impl ToString) -> ErrorData {
@@ -24,11 +25,11 @@ fn default_sudo_true() -> bool {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct ServiceControlParams {
+pub(crate) struct ServiceControlParams {
     /// Server name from ssh_list_servers (inventory server or ~/.ssh/config
     /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
     #[serde(alias = "connectionId")]
-    server: String,
+    pub(crate) server: String,
     /// systemd unit name e.g. mysql, php8.2-fpm, redis-server, cron
     service: String,
     /// Action: start | stop | restart | reload | status | enable | disable | is-active | is-enabled | logs
@@ -52,26 +53,7 @@ impl SshMcpServer {
         &self,
         Parameters(params): Parameters<ServiceControlParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let sudo = if params.sudo { "sudo " } else { "" };
-        let svc = shell_quote(&params.service);
-
-        let cmd = if params.action == "logs" {
-            format!(
-                "{sudo}journalctl -u {} -n {} --no-pager 2>&1",
-                svc, params.lines
-            )
-        } else {
-            match params.action.as_str() {
-                "start" | "stop" | "restart" | "reload" | "status"
-                | "enable" | "disable" | "is-active" | "is-enabled" => {
-                    format!("{sudo}systemctl {} {}", params.action, svc)
-                }
-                other => return Err(invalid_err(format!(
-                    "Unknown action '{}'. Use: start | stop | restart | reload | status | enable | disable | is-active | is-enabled | logs",
-                    other
-                ))),
-            }
-        };
+        let cmd = plan_service_control(&params).map_err(invalid_err)?.command;
 
         let (exit_code, stdout, stderr) = self.exec(&params.server, &cmd, 30_000).await?;
 
@@ -88,6 +70,42 @@ impl SshMcpServer {
     }
 }
 
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+pub(crate) fn plan_service_control(p: &ServiceControlParams) -> Result<Plan, String> {
+    let sudo = if p.sudo { "sudo " } else { "" };
+    let svc = shell_quote(&p.service);
+    let action = p.action.as_str();
+    let (class, cmd) = match action {
+        "logs" => (
+            Class::R,
+            format!("{sudo}journalctl -u {svc} -n {} --no-pager 2>&1", p.lines),
+        ),
+        "status" | "is-active" | "is-enabled" => {
+            (Class::R, format!("{sudo}systemctl {action} {svc}"))
+        }
+        "start" | "stop" | "restart" | "reload" | "enable" | "disable" => {
+            (Class::W, format!("{sudo}systemctl {action} {svc}"))
+        }
+        other => return Err(format!(
+            "Unknown action '{other}'. Use: start | stop | restart | reload | status | enable | disable | is-active | is-enabled | logs"
+        )),
+    };
+    Ok(Plan::new(class, Some(action), cmd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_is_a_write_with_the_adr_command() {
+        let p: ServiceControlParams = serde_json::from_value(serde_json::json!({
+            "server": "s", "service": "k3s", "action": "restart", "sudo": false
+        }))
+        .unwrap();
+        let plan = plan_service_control(&p).unwrap();
+        assert_eq!(
+            (plan.class, plan.command.as_str()),
+            (Class::W, "systemctl restart 'k3s'")
+        );
+    }
 }

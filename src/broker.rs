@@ -32,7 +32,7 @@ pub enum Election {
     Owner(OwnerListener),
     /// This instance forwards tool calls to an existing owner over the given peer.
     #[cfg(any(windows, unix))]
-    Proxy(rmcp::Peer<rmcp::RoleClient>),
+    Proxy(rmcp::Peer<rmcp::RoleClient>, StdioPeer),
 }
 
 /// Opaque wrapper over the platform's accept endpoint, so `main` stays
@@ -40,24 +40,97 @@ pub enum Election {
 #[cfg(windows)]
 pub struct OwnerListener(tokio::net::windows::named_pipe::NamedPipeServer);
 #[cfg(unix)]
-pub struct OwnerListener(tokio::net::UnixListener);
+pub struct OwnerListener(pub(crate) tokio::net::UnixListener);
+
+/// The stdio peer of a proxy process: the MCP client (Claude Code, T3, …)
+/// that started it. Filled once the stdio side has initialized.
+pub type StdioPeer = std::sync::Arc<std::sync::OnceLock<rmcp::Peer<rmcp::RoleServer>>>;
+
+/// The client handler a proxy uses towards the owner (ADR 0001, 3.3).
+///
+/// It declares form elicitation and forwards the owner's confirmation
+/// requests to the proxy's own stdio client. The proxy connects to the owner
+/// before its stdio client has initialized, so the stdio peer is read from a
+/// cell that is filled later. When the stdio client cannot be asked (not
+/// connected yet, or no form elicitation), the handler declines with
+/// [`crate::confirm::PROXY_UNSUPPORTED`] in `_meta`, and the owner refuses
+/// the call as `unsupported`.
+#[derive(Clone, Default)]
+pub struct ProxyClient {
+    pub stdio: StdioPeer,
+}
+
+impl rmcp::ClientHandler for ProxyClient {
+    fn get_info(&self) -> rmcp::model::ClientInfo {
+        use rmcp::model::{
+            ClientCapabilities, ElicitationCapability, FormElicitationCapability, Implementation,
+            InitializeRequestParams,
+        };
+        let mut caps = ClientCapabilities::default();
+        caps.elicitation = Some(ElicitationCapability {
+            form: Some(FormElicitationCapability::default()),
+            url: None,
+        });
+        InitializeRequestParams::new(
+            caps,
+            Implementation::new("ssh-mcp-proxy", env!("CARGO_PKG_VERSION")),
+        )
+    }
+
+    async fn create_elicitation(
+        &self,
+        request: rmcp::model::CreateElicitationRequestParams,
+        _context: rmcp::service::RequestContext<rmcp::RoleClient>,
+    ) -> Result<rmcp::model::CreateElicitationResult, rmcp::ErrorData> {
+        let Some(stdio) = self.stdio.get() else {
+            tracing::warn!(
+                "broker proxy: confirmation requested before the stdio client connected"
+            );
+            return Ok(crate::confirm::proxy_unsupported());
+        };
+        if !crate::confirm::supported(stdio) {
+            return Ok(crate::confirm::proxy_unsupported());
+        }
+        // The owner keeps its own 5-minute limit; this one only stops a
+        // forgotten request from hanging the proxy forever.
+        let limit = crate::confirm::TIMEOUT + std::time::Duration::from_secs(30);
+        match stdio
+            .create_elicitation_with_timeout(request, Some(limit))
+            .await
+        {
+            Ok(r) => Ok(r),
+            Err(rmcp::service::ServiceError::Timeout { .. }) => Ok(
+                rmcp::model::CreateElicitationResult::new(rmcp::model::ElicitationAction::Cancel),
+            ),
+            Err(e) => Err(rmcp::ErrorData::internal_error(
+                format!("broker proxy: forwarding the confirmation failed: {e}"),
+                None,
+            )),
+        }
+    }
+}
 
 /// Complete the MCP client handshake to the owner over any duplex stream,
-/// returning the client peer used to forward calls. The running client task is
-/// kept alive for the process lifetime.
+/// returning the client peer used to forward calls and the cell the proxy
+/// fills with its stdio peer. The running client task is kept alive for the
+/// process lifetime.
 #[cfg(any(windows, unix))]
-async fn handshake_client<S>(stream: S) -> Option<rmcp::Peer<rmcp::RoleClient>>
+pub(crate) async fn handshake_client<S>(
+    stream: S,
+) -> Option<(rmcp::Peer<rmcp::RoleClient>, StdioPeer)>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     use rmcp::ServiceExt;
-    match ().serve(stream).await {
+    let client = ProxyClient::default();
+    let stdio = client.stdio.clone();
+    match client.serve(stream).await {
         Ok(running) => {
             let peer = running.peer().clone();
             tokio::spawn(async move {
                 let _ = running.waiting().await;
             });
-            Some(peer)
+            Some((peer, stdio))
         }
         Err(e) => {
             tracing::warn!(error = %e, "ssh-mcp: proxy handshake to owner failed");
@@ -86,9 +159,9 @@ pub async fn elect() -> Election {
         Err(_) => {
             for _ in 0..40 {
                 if let Ok(client) = ClientOptions::new().open(DEFAULT_PIPE) {
-                    if let Some(peer) = handshake_client(client).await {
+                    if let Some((peer, stdio)) = handshake_client(client).await {
                         tracing::info!(pipe = DEFAULT_PIPE, "ssh-mcp: PROXY to existing broker");
-                        return Election::Proxy(peer);
+                        return Election::Proxy(peer, stdio);
                     }
                     break;
                 }
@@ -154,9 +227,9 @@ pub async fn elect() -> Election {
 
     // If a live owner is already listening, attach as a proxy.
     if let Ok(stream) = UnixStream::connect(&path).await {
-        if let Some(peer) = handshake_client(stream).await {
+        if let Some((peer, stdio)) = handshake_client(stream).await {
             tracing::info!(socket = %path.display(), "ssh-mcp: PROXY to existing broker");
-            return Election::Proxy(peer);
+            return Election::Proxy(peer, stdio);
         }
     }
 
@@ -171,9 +244,9 @@ pub async fn elect() -> Election {
         Err(_) => {
             // Lost a race with another starting instance — try once more to attach.
             if let Ok(stream) = UnixStream::connect(&path).await {
-                if let Some(peer) = handshake_client(stream).await {
+                if let Some((peer, stdio)) = handshake_client(stream).await {
                     tracing::info!(socket = %path.display(), "ssh-mcp: PROXY to existing broker");
-                    return Election::Proxy(peer);
+                    return Election::Proxy(peer, stdio);
                 }
             }
             tracing::warn!("ssh-mcp: no broker reachable; running standalone owner");

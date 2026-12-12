@@ -15,6 +15,8 @@ rmcp = { version = "1.8", features = [
     "client",
     "macros",
     "transport-io",
+    "elicitation",
+    "schemars",
 ] }
 
 # SSH + SFTP (pure Rust, no C dependencies)

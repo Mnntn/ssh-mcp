@@ -6,6 +6,7 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::policy::{shell_quote, Class, Plan};
 use crate::server::SshMcpServer;
 
 fn invalid_err(msg: impl ToString) -> ErrorData {
@@ -20,11 +21,11 @@ fn default_lines_50() -> u32 {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct DockerParams {
+pub(crate) struct DockerParams {
     /// Server name from ssh_list_servers (inventory server or ~/.ssh/config
     /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
     #[serde(alias = "connectionId")]
-    server: String,
+    pub(crate) server: String,
     /// Action: ps | start | stop | restart | logs | exec | pull | inspect
     action: String,
     /// Container name or ID (required for most actions)
@@ -55,41 +56,7 @@ impl SshMcpServer {
         &self,
         Parameters(params): Parameters<DockerParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let sudo = if params.sudo { "sudo " } else { "" };
-
-        let require_container = || {
-            params
-                .container
-                .as_deref()
-                .ok_or_else(|| invalid_err("'container' required for this action"))
-        };
-
-        let cmd = match params.action.as_str() {
-            "ps" => format!("{sudo}docker ps -a"),
-            "start"   => format!("{sudo}docker start {}", shell_quote(require_container()?)),
-            "stop"    => format!("{sudo}docker stop {}", shell_quote(require_container()?)),
-            "restart" => format!("{sudo}docker restart {}", shell_quote(require_container()?)),
-            "inspect" => format!("{sudo}docker inspect {}", shell_quote(require_container()?)),
-            "logs" => format!(
-                "{sudo}docker logs --tail={} {}",
-                params.lines,
-                shell_quote(require_container()?)
-            ),
-            "exec" => {
-                let container = require_container()?;
-                let command = params.command.as_deref()
-                    .ok_or_else(|| invalid_err("'command' required for exec action"))?;
-                format!("{sudo}docker exec {} {}", shell_quote(container), command)
-            }
-            "pull" => {
-                let image = params.image.as_deref()
-                    .ok_or_else(|| invalid_err("'image' required for pull action"))?;
-                format!("{sudo}docker pull {}", shell_quote(image))
-            }
-            other => return Err(invalid_err(format!(
-                "Unknown action '{}'. Use: ps | start | stop | restart | logs | exec | pull | inspect", other
-            ))),
-        };
+        let cmd = plan_docker(&params).map_err(invalid_err)?.command;
 
         let timeout_ms = params.timeout_ms.unwrap_or(if params.action == "pull" {
             300_000
@@ -112,6 +79,43 @@ impl SshMcpServer {
     }
 }
 
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+pub(crate) fn plan_docker(p: &DockerParams) -> Result<Plan, String> {
+    let sudo = if p.sudo { "sudo " } else { "" };
+    let container = || {
+        p.container
+            .as_deref()
+            .map(shell_quote)
+            .ok_or_else(|| "'container' required for this action".to_string())
+    };
+    let action = p.action.as_str();
+    let (class, cmd) = match action {
+        "ps" => (Class::R, format!("{sudo}docker ps -a")),
+        "inspect" => (Class::R, format!("{sudo}docker inspect {}", container()?)),
+        "logs" => (
+            Class::R,
+            format!("{sudo}docker logs --tail={} {}", p.lines, container()?),
+        ),
+        "start" | "stop" | "restart" => (
+            Class::W,
+            format!("{sudo}docker {action} {}", container()?),
+        ),
+        "pull" => {
+            let image = p.image.as_deref().ok_or("'image' required for pull action")?;
+            (Class::W, format!("{sudo}docker pull {}", shell_quote(image)))
+        }
+        "exec" => {
+            let c = container()?;
+            let command = p
+                .command
+                .as_deref()
+                .ok_or("'command' required for exec action")?;
+            (Class::C, format!("{sudo}docker exec {c} {command}"))
+        }
+        other => {
+            return Err(format!(
+                "Unknown action '{other}'. Use: ps | start | stop | restart | logs | exec | pull | inspect"
+            ))
+        }
+    };
+    Ok(Plan::new(class, Some(action), cmd))
 }

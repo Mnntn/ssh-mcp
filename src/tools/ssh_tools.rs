@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::inventory::{self, LoadState, Server, ADHOC_PREFIX};
+use crate::policy::{shell_quote, Class, Plan};
 use crate::server::{open_session, Endpoint, SshMcpServer};
 use crate::ssh_config::{self, Credentials};
 use crate::state::{SlotStatus, SshConnection};
@@ -59,14 +60,14 @@ struct SshConnectParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct SshExecParams {
+pub(crate) struct SshExecParams {
     /// Server name from ssh_list_servers (inventory server or ~/.ssh/config
     /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
     #[serde(alias = "connectionId")]
-    server: String,
+    pub(crate) server: String,
     /// Shell command to execute on the remote server
     command: String,
-    /// Working directory; prepended as `cd <cwd> && <command>`
+    /// Working directory; prepended as `cd '<cwd>' && <command>`
     cwd: Option<String>,
     /// Timeout in milliseconds (default: 60000)
     #[serde(default = "default_timeout")]
@@ -75,11 +76,11 @@ struct SshExecParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct SshUploadParams {
+pub(crate) struct SshUploadParams {
     /// Server name from ssh_list_servers (inventory server or ~/.ssh/config
     /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
     #[serde(alias = "connectionId")]
-    server: String,
+    pub(crate) server: String,
     /// Local file path to upload
     local_path: String,
     /// Destination path on the remote server
@@ -88,11 +89,11 @@ struct SshUploadParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct SshDownloadParams {
+pub(crate) struct SshDownloadParams {
     /// Server name from ssh_list_servers (inventory server or ~/.ssh/config
     /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
     #[serde(alias = "connectionId")]
-    server: String,
+    pub(crate) server: String,
     /// Source path on the remote server
     remote_path: String,
     /// Local destination path
@@ -101,21 +102,21 @@ struct SshDownloadParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct SshListParams {
+pub(crate) struct SshListParams {
     /// Server name from ssh_list_servers (inventory server or ~/.ssh/config
     /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
     #[serde(alias = "connectionId")]
-    server: String,
+    pub(crate) server: String,
     /// Remote directory path to list
     remote_path: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct SshDisconnectParams {
+pub(crate) struct SshDisconnectParams {
     /// Server name or adhoc- ID whose connection to close.
     #[serde(alias = "connectionId")]
-    server: String,
+    pub(crate) server: String,
 }
 
 // ── tool implementations ──────────────────────────────────────────────────────
@@ -164,6 +165,10 @@ impl SshMcpServer {
         }
         if let Some(w) = inventory::writable_warning(path) {
             inventory["warning"] = json!(w);
+        }
+        let mut audit = json!({ "path": self.audit_path(&state).display().to_string() });
+        if let Some(e) = self.audit.last_error() {
+            audit["error"] = json!(e);
         }
 
         if let Some(defaults) = state.defaults() {
@@ -257,6 +262,7 @@ impl SshMcpServer {
 
         let text = serde_json::to_string_pretty(&json!({
             "inventory": inventory,
+            "audit": audit,
             "servers": servers,
         }))
         .map_err(internal_err)?;
@@ -353,10 +359,7 @@ impl SshMcpServer {
         &self,
         Parameters(params): Parameters<SshExecParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let command = match &params.cwd {
-            Some(cwd) => format!("cd {} && {}", cwd, params.command),
-            None => params.command.clone(),
-        };
+        let command = plan_exec(&params).command;
 
         let (exit_code, stdout, stderr) =
             self.exec(&params.server, &command, params.timeout).await?;
@@ -491,10 +494,59 @@ impl SshMcpServer {
     }
 }
 
+// ── plans (ADR 2.1) ─────────────────────────────────────────────────────────
+
+pub(crate) fn plan_exec(p: &SshExecParams) -> Plan {
+    let cmd = match &p.cwd {
+        Some(cwd) => format!("cd {} && {}", shell_quote(cwd), p.command),
+        None => p.command.clone(),
+    };
+    Plan::new(Class::C, None, cmd)
+}
+
+pub(crate) fn plan_upload(p: &SshUploadParams) -> Plan {
+    Plan::new(
+        Class::W,
+        None,
+        format!("sftp put {}", shell_quote(&p.remote_path)),
+    )
+}
+
+pub(crate) fn plan_download(p: &SshDownloadParams) -> Plan {
+    Plan::new(
+        Class::R,
+        None,
+        format!("sftp get {}", shell_quote(&p.remote_path)),
+    )
+}
+
+pub(crate) fn plan_list(p: &SshListParams) -> Plan {
+    Plan::new(
+        Class::R,
+        None,
+        format!("sftp ls {}", shell_quote(&p.remote_path)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::server::tests::{owner, start_server};
+
+    #[test]
+    fn exec_cwd_is_quoted() {
+        let p: SshExecParams = serde_json::from_value(json!({
+            "server": "s", "command": "ls", "cwd": "/tmp; touch /tmp/pwn"
+        }))
+        .unwrap();
+        let plan = plan_exec(&p);
+        assert_eq!(plan.command, "cd '/tmp; touch /tmp/pwn' && ls");
+        assert_eq!(plan.class, Class::C);
+        let p: SshExecParams =
+            serde_json::from_value(json!({"server": "s", "command": "ls", "cwd": "/a'b"})).unwrap();
+        assert_eq!(plan_exec(&p).command, r"cd '/a'\''b' && ls");
+    }
+
     use std::sync::atomic::Ordering;
 
     #[tokio::test]
