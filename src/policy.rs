@@ -339,8 +339,9 @@ fn readonly_redirect(command: &str) -> Option<String> {
 fn denylist() -> &'static [(&'static str, Regex)] {
     static LIST: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
     LIST.get_or_init(|| {
-        // Command word at the start of the line or after a separator.
-        const B: &str = r"(^|[\s;&|(])";
+        // Command word at the start of the line or after a separator. A
+        // leading `\` (alias bypass) and a path (`/bin/rm`) are allowed.
+        const B: &str = r"(^|[\s;&|(])\\?(\S*/)?";
         const E: &str = r"(\s|$)";
         // Within one segment.
         const S: &str = r"[^;&|\n]*";
@@ -369,8 +370,11 @@ fn denylist() -> &'static [(&'static str, Regex)] {
             ("pip", format!(r"{B}pip3?\s+(install|uninstall)")),
             ("npm", format!(r"{B}npm\s+(install|uninstall|publish)")),
             ("git", format!(r"{B}git\s+(reset\s+--hard|push\s{S}--force|clean\s+-fd?)")),
-            ("| sh", r"\|\s*(ba|z|da)?sh(\s|$)".to_string()),
-            ("curl | sh", r"(curl|wget)\s+[^|]*\|\s*(ba)?sh".to_string()),
+            ("| sh", r"\|\s*\\?(\S*/)?(ba|z|da)?sh(\s|$)".to_string()),
+            ("curl | sh", r"(curl|wget)\s+[^|]*\|\s*\\?(\S*/)?(ba)?sh".to_string()),
+            // awk runs commands with system() and `| "cmd"`, writes files
+            // with `> "file"`.
+            ("awk", format!(r#"{B}[gm]?awk\s.*(\bsystem\s*\(|[|>]\s*")"#)),
             ("kubectl", format!(r"{B}kubectl\s({S}\s)?(delete|apply|create|replace|patch|edit|scale|drain|cordon|uncordon|taint|label|annotate|set|exec|cp|run)(\s|$)")),
             ("kubectl rollout", format!(r"{B}kubectl\s({S}\s)?rollout\s+(restart|undo)")),
             ("helm", format!(r"{B}helm\s({S}\s)?(install|upgrade|uninstall|rollback)(\s|$)")),
@@ -597,6 +601,42 @@ mod tests {
         ] {
             let d = decide(&s, &c(cmd));
             assert!(is_deny(&d), "{cmd}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn readonly_denylist_sees_paths_backslashes_and_awk() {
+        let s = settings(Mode::Readonly, Confirm::Never, &[], &[]);
+        for cmd in [
+            "/bin/rm -rf /tmp/x",
+            "/usr/bin/touch /tmp/x",
+            "\\rm x",
+            "ls; \\touch /tmp/x",
+            "/usr/bin/systemctl restart nginx",
+            "/usr/local/bin/kubectl delete pod api-1",
+            "ls | /bin/sh",
+            "awk 'BEGIN{system(\"rm x\")}'",
+            "gawk '{ print | \"sh\" }' f",
+            "mawk '{ print > \"/etc/x\" }' f",
+            "/usr/bin/awk 'BEGIN { system (\"id\") }'",
+        ] {
+            let d = decide(&s, &c(cmd));
+            assert!(is_deny(&d), "{cmd}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn readonly_paths_that_only_look_like_commands_pass() {
+        let s = settings(Mode::Readonly, Confirm::Never, &[], &[]);
+        for cmd in [
+            "ls /usr/bin/",
+            "cat /bin/rmdir-notes.txt",
+            "ls -la /usr/sbin/",
+            "awk '{print $1}' /var/log/syslog",
+            "awk -F: '$3 >= 1000 {print $1}' /etc/passwd",
+        ] {
+            let d = decide(&s, &c(cmd));
+            assert!(is_allow(&d), "{cmd}: {d:?}");
         }
     }
 
