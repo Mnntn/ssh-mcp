@@ -70,16 +70,16 @@ impl Outcome {
     pub fn refusal(&self) -> String {
         match self {
             Outcome::Accepted => String::new(),
-            Outcome::Declined => "the human declined the confirmation".into(),
-            Outcome::Cancelled => "the confirmation was cancelled".into(),
-            Outcome::Unsupported => "the client does not support confirmation (MCP elicitation). \
-                 Run the command yourself, or add it to allow_patterns"
+            Outcome::Declined => "человек отклонил подтверждение".into(),
+            Outcome::Cancelled => "подтверждение отменено".into(),
+            Outcome::Unsupported => "клиент не поддерживает подтверждение (MCP elicitation): \
+                 выполните команду сами или добавьте её в allow_patterns"
                 .into(),
             Outcome::TimedOut => format!(
-                "no answer to the confirmation within {} minutes",
+                "нет ответа на подтверждение за {} минут",
                 TIMEOUT.as_secs() / 60
             ),
-            Outcome::Failed(e) => format!("the confirmation request failed: {e}"),
+            Outcome::Failed(e) => format!("запрос подтверждения не удался: {e}"),
         }
     }
 }

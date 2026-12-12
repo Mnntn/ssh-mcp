@@ -9,9 +9,9 @@
 //! that does not parse is never replaced by an older good version: every call
 //! to a named server is refused until the owner fixes the file (section 1.1).
 //!
-//! This module only parses and stores the policy fields (`mode`, `confirm`,
-//! `allow_patterns`, `deny_patterns`, `audit`, `host_key`). Enforcing them is
-//! #18 and #19.
+//! This module parses and checks the policy fields (`mode`, `confirm`,
+//! `allow_patterns`, `deny_patterns`, `audit`, `host_key`). `crate::policy`
+//! enforces them; `host_key` is #19.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ pub const INVENTORY_ENV: &str = "SSH_MCP_INVENTORY";
 
 // ── value types ──────────────────────────────────────────────────────────────
 
-/// Policy mode (ADR section 2.2). Parsed only; #18 enforces it.
+/// Policy mode (ADR section 2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
@@ -37,7 +37,7 @@ pub enum Mode {
     Restricted,
 }
 
-/// Human confirmation setting (ADR section 3). Parsed only; #18 enforces it.
+/// Human confirmation setting (ADR section 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Confirm {
@@ -121,11 +121,10 @@ impl Default for Defaults {
     }
 }
 
-/// The `[audit]` table. Stored for #18.
+/// The `[audit]` table.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuditSection {
-    #[allow(dead_code)] // read by the audit log in #18
     pub path: Option<String>,
 }
 
@@ -214,7 +213,6 @@ pub struct ServerError {
 #[derive(Debug, Clone, Default)]
 pub struct Inventory {
     pub defaults: Defaults,
-    #[allow(dead_code)] // read by the audit log in #18
     pub audit: AuditSection,
     pub servers: BTreeMap<String, Result<Server, ServerError>>,
 }
@@ -372,6 +370,11 @@ fn parse_server(
         for p in list {
             regex::Regex::new(p).map_err(|e| fail(format!("{field}: invalid regex {p:?}: {e}")))?;
         }
+    }
+    // ADR 2.4: an unanchored allow pattern would let `kubectl get` allow
+    // `rm -rf / # kubectl get`.
+    if let Some(p) = t.allow_patterns.iter().find(|p| !p.starts_with('^')) {
+        return Err(fail(format!("allow_patterns: {p:?} must start with `^`")));
     }
 
     Ok(Server {

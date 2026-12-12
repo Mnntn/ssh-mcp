@@ -2,9 +2,11 @@ use anyhow::Result;
 use rmcp::{transport::stdio, ServiceExt};
 use tracing_subscriber::{fmt, EnvFilter};
 
+mod audit;
 mod broker;
 mod confirm;
 mod inventory;
+mod policy;
 mod server;
 mod ssh_config;
 mod state;

@@ -21,15 +21,16 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use crate::policy::{self, Class, Plan};
 use crate::server::SshMcpServer;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct HealthCheckParams {
+pub(crate) struct HealthCheckParams {
     /// Server name from ssh_list_servers (inventory server or ~/.ssh/config
     /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
     #[serde(alias = "connectionId")]
-    server: String,
+    pub(crate) server: String,
     /// Domains to check cert-expiry and HTTP status for. If omitted, derived from
     /// the Let's Encrypt live certs on the host.
     #[serde(default)]
@@ -114,7 +115,9 @@ impl SshMcpServer {
         &self,
         Parameters(params): Parameters<HealthCheckParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        // Fail the whole call on an unknown or refused name, before any probe.
+        // Bad domains and unknown or refused names fail the whole call,
+        // before any probe.
+        plan_health(&params).map_err(|e| ErrorData::invalid_params(e, None))?;
         self.resolve(&params.server).await?;
 
         let want =
@@ -261,6 +264,22 @@ echo "reboot_required=$(test -f /var/run/reboot-required && echo true || echo fa
     }
 }
 
+/// The health battery only reads. Domains go into a shell `for` loop, so
+/// each must be a plain host name (ADR 2.4).
+pub(crate) fn plan_health(p: &HealthCheckParams) -> Result<Plan, String> {
+    for d in &p.domains {
+        policy::check_domain(d)?;
+    }
+    let mut desc = "vps_health_check".to_string();
+    if !p.categories.is_empty() {
+        desc.push_str(&format!(" categories={}", p.categories.join(",")));
+    }
+    if !p.domains.is_empty() {
+        desc.push_str(&format!(" domains={}", p.domains.join(",")));
+    }
+    Ok(Plan::new(Class::R, None, desc))
+}
+
 fn err_obj(msg: &str) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("_error".into(), Value::String(msg.to_string()));
@@ -277,6 +296,20 @@ fn json_result(value: serde_json::Value) -> CallToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn domains_are_checked() {
+        let p: HealthCheckParams = serde_json::from_value(json!({
+            "server": "s", "domains": ["example.com", "a.b-c.org"]
+        }))
+        .unwrap();
+        assert_eq!(plan_health(&p).unwrap().class, Class::R);
+        for bad in ["x.com; touch /tmp/pwn", "$(id)", "a b", "`id`"] {
+            let p: HealthCheckParams =
+                serde_json::from_value(json!({"server": "s", "domains": [bad]})).unwrap();
+            assert!(plan_health(&p).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn parses_mixed_line_protocol() {

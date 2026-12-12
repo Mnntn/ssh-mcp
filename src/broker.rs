@@ -40,7 +40,7 @@ pub enum Election {
 #[cfg(windows)]
 pub struct OwnerListener(tokio::net::windows::named_pipe::NamedPipeServer);
 #[cfg(unix)]
-pub struct OwnerListener(tokio::net::UnixListener);
+pub struct OwnerListener(pub(crate) tokio::net::UnixListener);
 
 /// The stdio peer of a proxy process: the MCP client (Claude Code, T3, …)
 /// that started it. Filled once the stdio side has initialized.
@@ -83,7 +83,9 @@ impl rmcp::ClientHandler for ProxyClient {
         _context: rmcp::service::RequestContext<rmcp::RoleClient>,
     ) -> Result<rmcp::model::CreateElicitationResult, rmcp::ErrorData> {
         let Some(stdio) = self.stdio.get() else {
-            tracing::warn!("broker proxy: confirmation requested before the stdio client connected");
+            tracing::warn!(
+                "broker proxy: confirmation requested before the stdio client connected"
+            );
             return Ok(crate::confirm::proxy_unsupported());
         };
         if !crate::confirm::supported(stdio) {
@@ -113,7 +115,9 @@ impl rmcp::ClientHandler for ProxyClient {
 /// fills with its stdio peer. The running client task is kept alive for the
 /// process lifetime.
 #[cfg(any(windows, unix))]
-pub(crate) async fn handshake_client<S>(stream: S) -> Option<(rmcp::Peer<rmcp::RoleClient>, StdioPeer)>
+pub(crate) async fn handshake_client<S>(
+    stream: S,
+) -> Option<(rmcp::Peer<rmcp::RoleClient>, StdioPeer)>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {

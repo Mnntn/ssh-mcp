@@ -7,11 +7,12 @@
 - убрали Telnet, Serial, инструменты для сетевого оборудования и ненужные серверные инструменты (nginx, certbot, ufw, mysql, redis, обновление пакетов, деплой сайта);
 - переименовали крейт, бинарник и префикс переменных окружения (`SSHCONNECT_` → `SSH_MCP_`).
 
-- инструменты принимают имя сервера из инвентаря или `~/.ssh/config`, соединение открывается само при первом вызове (раздел «Инвентарь серверов» ниже).
+- инструменты принимают имя сервера из инвентаря или `~/.ssh/config`, соединение открывается само при первом вызове (раздел «Инвентарь серверов» ниже);
+- политика `unrestricted` / `readonly` / `restricted`, подтверждение через MCP elicitation и журнал аудита (раздел «Политика» ниже).
 
 Что ещё планируем (план в issues репозитория):
 
-- политика `readonly` и `restricted`, журнал аудита, строгая проверка host key по умолчанию;
+- строгая проверка host key по умолчанию (#19);
 - переносим из mcp-ssh-manager туннели, группы серверов, сессии с состоянием, Postgres и rsync.
 
 Замер 11.12.2026 на macOS arm64: процесс-владелец с открытым соединением занимает 10,7 МБ RSS, прокси брокера 9,6 МБ. Node-версия mcp-ssh-manager 3.7.0 на той же работе заняла 93,2 МБ.
@@ -37,13 +38,20 @@ audit = true
 [audit]
 path = "~/.local/state/ssh-mcp/audit.jsonl"
 
+# Прод: агент работает без подтверждений. Защита: deny_patterns и журнал.
 [servers.prod-1]
 description = "k3s control plane, Postgres primary"
 groups = ["prod", "k3s"]
 mode = "unrestricted"
-confirm = "writes"
-allow_patterns = ['^kubectl (get|describe|logs)( |$)']
-deny_patterns = ['(?i)\bdrop\s+(table|database|schema)\b']
+confirm = "never"
+deny_patterns = [
+  '\brm\s+(-\S+\s+)*/(\s|$)',                    # rm -rf /
+  '\bmkfs(\.|\s)',                                # mkfs, mkfs.ext4
+  '\bdd\s.*\bof=/dev/',                           # dd of=/dev/sda
+  '(?i)\bdrop\s+(database|schema)\b',             # DROP DATABASE
+  '(^|[\s;&|])(shutdown|reboot|poweroff|halt)(\s|$)',
+  '\bkubectl\s+delete\s+(ns|namespace|pv|pvc)\b',
+]
 
 [servers.vault-1]
 ssh_alias = "vault"      # имя в ~/.ssh/config, если оно другое
@@ -67,11 +75,9 @@ host_key = "accept-new"
 | `identity_file` | из `ssh -G` | Ключ, который пробуется первым |
 | `use_agent` | `true` | Предлагать ключи из ssh-agent |
 | `description`, `groups` | пусто | Показываются в `ssh_list_servers` |
-| `mode`, `confirm`, `audit` | из `[defaults]` | Политика (#18) |
-| `allow_patterns`, `deny_patterns` | `[]` | Regex для политики (#18) |
-| `host_key` | `strict` | Проверка host key (#19) |
-
-Сейчас ssh-mcp только разбирает и показывает `mode`, `confirm`, `allow_patterns`, `deny_patterns`, `audit` и `host_key`. Политику, журнал аудита и проверку host key добавят #18 и #19.
+| `mode`, `confirm`, `audit` | из `[defaults]` | Политика, раздел «Политика» ниже |
+| `allow_patterns`, `deny_patterns` | `[]` | Regex для политики. Каждый allow-шаблон начинается с `^` |
+| `host_key` | `strict` | Проверка host key (#19). Пока только разбирается |
 
 Правила загрузки:
 
@@ -94,6 +100,99 @@ host_key = "accept-new"
 `ssh_connect` нужен только для хостов, которых нет в конфиге. Он возвращает ID с префиксом `adhoc-`. Если адрес и порт совпадают с сервером из инвентаря, `ssh_connect` отказывает и называет имя этого сервера.
 
 `ssh_list_servers` показывает имя, источник, адрес, пользователя, описание, группы, поля политики, состояние соединения и ошибку конфигурации. Секретов в ответе нет.
+
+## Политика
+
+Решения описаны в [ADR 0001](docs/adr/0001-inventory-policy-hostkeys.md), раздел 2. Проверку делает процесс-владелец брокера до обращения к серверу. Вызов через прокси брокера проверяется так же, как прямой.
+
+Для каждого вызова ssh-mcp сначала строит итоговую строку команды. По ней же он проверяет политику и пишет журнал. Например, `ubuntu_service_control` с `action=restart` и `service=k3s` проверяется как `systemctl restart 'k3s'`. Поэтому `allow_patterns` и `deny_patterns` удобно писать по строкам журнала.
+
+Классы вызовов:
+
+- **R** — чтение: `vps_system_stats`, `vps_logs`, `vps_file_read`, `ssh_download_file`, `ssh_list_files`, `vps_health_check`, а также действия чтения у `vps_process`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`.
+- **W** — запись, команду строит ssh-mcp: `ssh_upload_file` (проверяется как `sftp put '<путь>'`), `vps_process kill`, `vps_file_ops` кроме `find`, `vps_cron add|remove`, `vps_docker start|stop|restart|pull`, `ubuntu_service_control start|stop|restart|reload|enable|disable`.
+- **C** — команда агента: `ssh_exec`, `vps_docker exec`.
+- **L** — локальные: `ssh_list_servers`, `ssh_connect`, `ssh_disconnect`. Политика их не проверяет.
+
+Режимы:
+
+| Режим | R | W | C |
+| --- | --- | --- | --- |
+| `unrestricted` | да | да | да |
+| `readonly` | да | отказ | встроенный список запретов |
+| `restricted` | да | только по `allow_patterns` | только по `allow_patterns` |
+
+Правила для всех режимов:
+
+- Если W или C совпала с `deny_patterns`, вызов получает отказ. Deny сильнее allow. `deny_patterns` ищутся в любом месте строки.
+- Для `allow_patterns` ssh-mcp делит команду на сегменты по `;`, `&&`, `||`, `|`, `&` и переводу строки вне кавычек. Каждый сегмент должен подойти под allow-шаблон сам.
+- Команда с `$(`, `` ` ``, `<(` или `>(` под `allow_patterns` не подходит никогда.
+- Перенаправления `>` и `>>` под `allow_patterns` разрешены только в `/dev/null` и в форме `2>&1`.
+- Пустой `allow_patterns` в `restricted` означает отказ на все W и C.
+- Неверный regex или allow-шаблон без `^` ломают сервер: все вызовы к нему получают отказ.
+
+Встроенный список запретов `readonly` взят из `policy.js` mcp-ssh-manager и дополнен командами нашего стека: `kubectl` с изменяющими подкомандами, `helm install|upgrade|uninstall|rollback`, изменяющий SQL в `psql` и `clickhouse-client`, `redis-cli flushall|del|set|…`, `vault write|delete|kv put|…`, `iptables`, `nft`, `ufw`, обёртки `bash -c`, `eval`, `xargs`, `find -exec|-delete`, `python -c`, `perl -e`, а также `touch`, `mkdir`, `cp`, `ln`, `sed -i` и запись перенаправлением вне `/tmp/`. Этот список защищает от случайной ошибки агента, а не от обхода: base64, переменные и скрипт на сервере его обходят.
+
+Перед построением команды ssh-mcp проверяет параметры, которые попадают в shell:
+
+| Инструмент | Параметр | Правило |
+| --- | --- | --- |
+| `vps_logs` | `unit` | `^[A-Za-z0-9@._:-]+$`, затем в кавычках |
+| `vps_process` | `signal` | одно из `TERM`, `KILL`, `HUP`, `INT`, `USR1`, `USR2` |
+| `vps_file_ops` | `permissions` | `^[0-7]{3,4}$` или `^[ugoa]*[-+=][rwxXst]+$` |
+| `vps_health_check` | `domains[]` | `^[A-Za-z0-9.-]+$` |
+| `ssh_exec` | `cwd` | в одинарных кавычках |
+| `vps_cron` | `user` | `^[a-z_][a-z0-9_-]*$` |
+
+Отказ возвращается агенту как результат с `isError: true` и причиной, например `policy: vault-1 (restricted): сегмент "ls" не подходит под allow_patterns`.
+
+### Подтверждение
+
+`confirm = "writes"` включает вопрос человеку. Вопрос идёт, если вызов класса W или C не подошёл под `allow_patterns` и не попал в `deny_patterns`. В `restricted` вопроса нет: такой вызов получает отказ.
+
+ssh-mcp спрашивает через MCP elicitation. Ответ даёт интерфейс клиента, а не модель, и режим bypass permissions его не выключает. Запрос — форма с пустой схемой, в тексте сервер, команда, причина и уникальный ID запроса:
+
+```
+[ssh-mcp] prod-1 (unrestricted, confirm=writes)
+ssh_exec: kubectl rollout restart deploy/api -n app
+Причина: сегмент "kubectl rollout restart deploy/api -n app" не подходит под allow_patterns, confirm=writes
+Запрос 4F1C2A9B07DE
+```
+
+- `accept` — команда выполняется.
+- `decline`, `cancel`, нет ответа за 5 минут — отказ.
+- Клиент не объявил elicitation — отказ с подсказкой выполнить команду самому или добавить её в `allow_patterns`.
+
+Прокси брокера объявляет elicitation владельцу и пересылает вопрос своему клиенту. Поэтому вопрос приходит в тот клиент, чей агент сделал вызов.
+
+Владелец выбрал `confirm = "never"` для прода: агенты работают долго и без человека. Прод защищают `deny_patterns` и журнал. `confirm = "writes"` остаётся опцией для отдельных серверов. Работу карточки подтверждения в T3 и Claude Code в режиме bypass permissions пока не проверяли.
+
+### Журнал аудита
+
+Решения описаны в ADR 0001, раздел 2.6.
+
+- Файл JSONL, путь из `[audit].path`, по умолчанию `~/.local/state/ssh-mcp/audit.jsonl`. ssh-mcp создаёт файл с правами 0600 и каталог с правами 0700.
+- `audit = false` у сервера или в `[defaults]` выключает журнал для него.
+- На каждый вызов к серверу ssh-mcp пишет две строки с общим `id`. Строку `decision` он пишет до выполнения, строку `result` — после. Вызов с отказом получает только строку `decision`.
+- `decision`: `allow`, `deny`, `confirmed`, `declined`, `cancelled`, `unsupported`, `timeout`.
+- Stdout и stderr в журнал не попадают. Строка короче 4 КБ, длинные поля обрезаются.
+- Секреты скрываются по имени поля (`password`, `passphrase`, `token`, `secret`, `apikey`, `private_key`, `authorization`, …) и внутри команды: `-p<пароль>`, `--password`, `PGPASSWORD=`, `MYSQL_PWD=`, `*_TOKEN=`, `*_SECRET=`, `*_PASSWORD=`, `Authorization: Bearer`, `redis-cli -a`, `user:pass@` в URL. Это эвристика, поэтому секреты в командах лучше не передавать.
+- Если запись не удалась, вызов всё равно выполняется. ssh-mcp пишет предупреждение в stderr один раз на путь, `ssh_list_servers` показывает ошибку в поле `audit.error`.
+- Ротацию ssh-mcp не делает. Используйте `newsyslog` или `logrotate`.
+
+```json
+{"id":"4F1C2A9B07DE","ts":"2026-12-12T10:15:02.331Z","phase":"decision","server":"prod-1","source":"inventory","tool":"ubuntu_service_control","action":"restart","class":"W","mode":"unrestricted","command":"systemctl restart 'k3s'","args":{"action":"restart","service":"k3s"},"decision":"allow","reason":"confirm=never","confirm":null,"client":"claude-code","pid":48211}
+{"id":"4F1C2A9B07DE","ts":"2026-12-12T10:15:04.902Z","phase":"result","server":"prod-1","exit_code":0,"duration_ms":2571,"error":null}
+```
+
+### Ручная проверка подтверждения
+
+`scripts/elicit_driver.py` запускает собранный бинарник как владельца и как прокси и отвечает на вопросы сам. К серверам скрипт не подключается:
+
+```sh
+cargo build
+python3 -I scripts/elicit_driver.py "$PWD/target/debug/ssh-mcp" "$(mktemp -d)"
+```
 
 Ниже — README оригинала, сокращённый под оставшиеся инструменты.
 
@@ -222,7 +321,11 @@ cargo test --bin ssh-mcp
 ```
 
 Unit tests cover `ssh -G` alias resolution, inventory parsing, name resolution, the
-single-flight connection pool and the one-off connection check. Auto-connect, reconnect
+single-flight connection pool, the one-off connection check, every policy mode and
+rule, the parameter checks, audit masking and the audit file. The policy also runs end
+to end against an in-process SSH server, both directly and through a broker proxy on a
+Unix socket in a temporary directory, with a test client that accepts, declines,
+cancels or does not support elicitation. Auto-connect, reconnect
 after a dropped connection and the no-retry rule run against an in-process SSH server on
 127.0.0.1. Protocol and
 broker behavior are checked by sending an `initialize` + `tools/list` sequence to the

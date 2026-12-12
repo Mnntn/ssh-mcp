@@ -1,3 +1,4 @@
+use crate::policy::{self, shell_quote, Class, Plan};
 use crate::server::SshMcpServer;
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -19,11 +20,11 @@ fn invalid_err(msg: impl ToString) -> ErrorData {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct FileReadParams {
+pub(crate) struct FileReadParams {
     /// Server name from ssh_list_servers (inventory server or ~/.ssh/config
     /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
     #[serde(alias = "connectionId")]
-    server: String,
+    pub(crate) server: String,
     /// Remote file path to read
     path: String,
     /// Limit output to this many lines (optional)
@@ -38,11 +39,11 @@ struct FileReadParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct FileOpsParams {
+pub(crate) struct FileOpsParams {
     /// Server name from ssh_list_servers (inventory server or ~/.ssh/config
     /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
     #[serde(alias = "connectionId")]
-    server: String,
+    pub(crate) server: String,
     /// Operation: delete | mkdir | chmod | chown | find | copy | move
     action: String,
     /// Source path
@@ -65,11 +66,11 @@ struct FileOpsParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct CronParams {
+pub(crate) struct CronParams {
     /// Server name from ssh_list_servers (inventory server or ~/.ssh/config
     /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
     #[serde(alias = "connectionId")]
-    server: String,
+    pub(crate) server: String,
     /// Action: list | add | remove
     action: String,
     /// Run as this user (requires sudo); omit for current user
@@ -94,14 +95,7 @@ impl SshMcpServer {
         &self,
         Parameters(params): Parameters<FileReadParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let sudo = if params.sudo { "sudo " } else { "" };
-        let path = shell_quote(&params.path);
-
-        let cmd = match params.lines {
-            None => format!("{sudo}cat {path}"),
-            Some(n) if params.from_end => format!("{sudo}tail -n {n} {path}"),
-            Some(n) => format!("{sudo}head -n {n} {path}"),
-        };
+        let cmd = plan_file_read(&params).command;
 
         let (exit_code, stdout, stderr) = self.exec(&params.server, &cmd, 30_000).await?;
 
@@ -127,56 +121,7 @@ impl SshMcpServer {
         &self,
         Parameters(params): Parameters<FileOpsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let sudo = if params.sudo { "sudo " } else { "" };
-        let r = if params.recursive { " -r" } else { "" };
-        let r_upper = if params.recursive { " -R" } else { "" };
-        let path = shell_quote(&params.path);
-
-        let cmd = match params.action.as_str() {
-            "delete" => {
-                let flag = if params.recursive { "-rf" } else { "-f" };
-                format!("{sudo}rm {flag} {path}")
-            }
-            "mkdir" => format!("{sudo}mkdir -p {path}"),
-            "chmod" => {
-                let perms = params
-                    .permissions
-                    .as_deref()
-                    .ok_or_else(|| invalid_err("'permissions' required for chmod"))?;
-                format!("{sudo}chmod{r_upper} {perms} {path}")
-            }
-            "chown" => {
-                let owner = params
-                    .owner
-                    .as_deref()
-                    .ok_or_else(|| invalid_err("'owner' required for chown"))?;
-                format!("{sudo}chown{r_upper} {} {path}", shell_quote(owner))
-            }
-            "find" => {
-                let pattern = params.pattern.as_deref().unwrap_or("*");
-                format!("find {path} -name {} 2>&1", shell_quote(pattern))
-            }
-            "copy" => {
-                let dest = params
-                    .destination
-                    .as_deref()
-                    .ok_or_else(|| invalid_err("'destination' required for copy"))?;
-                format!("{sudo}cp{r} {path} {}", shell_quote(dest))
-            }
-            "move" => {
-                let dest = params
-                    .destination
-                    .as_deref()
-                    .ok_or_else(|| invalid_err("'destination' required for move"))?;
-                format!("{sudo}mv {path} {}", shell_quote(dest))
-            }
-            other => {
-                return Err(invalid_err(format!(
-                    "Unknown action '{}'. Use: delete | mkdir | chmod | chown | find | copy | move",
-                    other
-                )))
-            }
-        };
+        let cmd = plan_file_ops(&params).map_err(invalid_err)?.command;
 
         let (exit_code, stdout, stderr) = self.exec(&params.server, &cmd, 30_000).await?;
 
@@ -199,41 +144,7 @@ impl SshMcpServer {
         &self,
         Parameters(params): Parameters<CronParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let user_flag = match (&params.user, params.sudo) {
-            (Some(u), true) => format!("sudo crontab -u {} ", u),
-            (Some(u), false) => format!("crontab -u {} ", u),
-            _ => "crontab ".to_string(),
-        };
-
-        let cmd = match params.action.as_str() {
-            "list" => format!("{user_flag}-l 2>/dev/null || echo '(no crontab)'"),
-            "add" => {
-                let entry = params
-                    .entry
-                    .as_deref()
-                    .ok_or_else(|| invalid_err("'entry' required for add action"))?;
-                format!(
-                    "({user_flag}-l 2>/dev/null; echo {}) | {user_flag}-",
-                    shell_quote(entry)
-                )
-            }
-            "remove" => {
-                let pattern = params
-                    .pattern
-                    .as_deref()
-                    .ok_or_else(|| invalid_err("'pattern' required for remove action"))?;
-                format!(
-                    "{user_flag}-l 2>/dev/null | grep -vF {} | {user_flag}-",
-                    shell_quote(pattern)
-                )
-            }
-            other => {
-                return Err(invalid_err(format!(
-                    "Unknown action '{}'. Use: list | add | remove",
-                    other
-                )))
-            }
-        };
+        let cmd = plan_cron(&params).map_err(invalid_err)?.command;
 
         let (exit_code, stdout, stderr) = self.exec(&params.server, &cmd, 15_000).await?;
 
@@ -250,7 +161,179 @@ impl SshMcpServer {
     }
 }
 
-/// Wrap a string in single quotes, escaping any embedded single quotes.
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+// ── plans (ADR 2.1) ─────────────────────────────────────────────────────────
+
+pub(crate) fn plan_file_read(p: &FileReadParams) -> Plan {
+    let sudo = if p.sudo { "sudo " } else { "" };
+    let path = shell_quote(&p.path);
+    let cmd = match p.lines {
+        None => format!("{sudo}cat {path}"),
+        Some(n) if p.from_end => format!("{sudo}tail -n {n} {path}"),
+        Some(n) => format!("{sudo}head -n {n} {path}"),
+    };
+    Plan::new(Class::R, None, cmd)
+}
+
+pub(crate) fn plan_file_ops(p: &FileOpsParams) -> Result<Plan, String> {
+    let sudo = if p.sudo { "sudo " } else { "" };
+    let r = if p.recursive { " -r" } else { "" };
+    let r_upper = if p.recursive { " -R" } else { "" };
+    let path = shell_quote(&p.path);
+    let action = p.action.as_str();
+    let dest = || {
+        p.destination
+            .as_deref()
+            .map(shell_quote)
+            .ok_or_else(|| format!("'destination' required for {action}"))
+    };
+    let cmd = match action {
+        "find" => {
+            let pattern = p.pattern.as_deref().unwrap_or("*");
+            return Ok(Plan::new(
+                Class::R,
+                Some(action),
+                format!("find {path} -name {} 2>&1", shell_quote(pattern)),
+            ));
+        }
+        "delete" => {
+            let flag = if p.recursive { "-rf" } else { "-f" };
+            format!("{sudo}rm {flag} {path}")
+        }
+        "mkdir" => format!("{sudo}mkdir -p {path}"),
+        "chmod" => {
+            let perms = p
+                .permissions
+                .as_deref()
+                .ok_or("'permissions' required for chmod")?;
+            policy::check_permissions(perms)?;
+            format!("{sudo}chmod{r_upper} {perms} {path}")
+        }
+        "chown" => {
+            let owner = p.owner.as_deref().ok_or("'owner' required for chown")?;
+            format!("{sudo}chown{r_upper} {} {path}", shell_quote(owner))
+        }
+        "copy" => format!("{sudo}cp{r} {path} {}", dest()?),
+        "move" => format!("{sudo}mv {path} {}", dest()?),
+        other => {
+            return Err(format!(
+                "Unknown action '{other}'. Use: delete | mkdir | chmod | chown | find | copy | move"
+            ))
+        }
+    };
+    Ok(Plan::new(Class::W, Some(action), cmd))
+}
+
+pub(crate) fn plan_cron(p: &CronParams) -> Result<Plan, String> {
+    if let Some(u) = &p.user {
+        policy::check_cron_user(u)?;
+    }
+    let user_flag = match (&p.user, p.sudo) {
+        (Some(u), true) => format!("sudo crontab -u {u} "),
+        (Some(u), false) => format!("crontab -u {u} "),
+        _ => "crontab ".to_string(),
+    };
+    let action = p.action.as_str();
+    let (class, cmd) = match action {
+        "list" => (
+            Class::R,
+            format!("{user_flag}-l 2>/dev/null || echo '(no crontab)'"),
+        ),
+        "add" => {
+            let entry = p
+                .entry
+                .as_deref()
+                .ok_or("'entry' required for add action")?;
+            (
+                Class::W,
+                format!(
+                    "({user_flag}-l 2>/dev/null; echo {}) | {user_flag}-",
+                    shell_quote(entry)
+                ),
+            )
+        }
+        "remove" => {
+            let pattern = p
+                .pattern
+                .as_deref()
+                .ok_or("'pattern' required for remove action")?;
+            (
+                Class::W,
+                format!(
+                    "{user_flag}-l 2>/dev/null | grep -vF {} | {user_flag}-",
+                    shell_quote(pattern)
+                ),
+            )
+        }
+        other => {
+            return Err(format!(
+                "Unknown action '{other}'. Use: list | add | remove"
+            ))
+        }
+    };
+    Ok(Plan::new(class, Some(action), cmd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ops(v: serde_json::Value) -> FileOpsParams {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn chmod_permissions_are_checked() {
+        let p = plan_file_ops(&ops(json!({
+            "server": "s", "action": "chmod", "path": "/srv/a b", "permissions": "0640"
+        })))
+        .unwrap();
+        assert_eq!(
+            (p.class, p.command.as_str()),
+            (Class::W, "chmod 0640 '/srv/a b'")
+        );
+        for bad in ["755 /etc; touch /tmp/x", "$(id)", "u+x /"] {
+            let r = plan_file_ops(&ops(json!({
+                "server": "s", "action": "chmod", "path": "/x", "permissions": bad
+            })));
+            assert!(r.is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn find_is_a_read_and_the_rest_are_writes() {
+        let find = plan_file_ops(&ops(json!({"server": "s", "action": "find", "path": "/x"})));
+        assert_eq!(find.unwrap().class, Class::R);
+        let rm = plan_file_ops(&ops(
+            json!({"server": "s", "action": "delete", "path": "/x"}),
+        ));
+        assert_eq!(rm.unwrap().command, "rm -f '/x'");
+        let bad = plan_file_ops(&ops(
+            json!({"server": "s", "action": "shred", "path": "/x"}),
+        ));
+        assert!(bad.is_err());
+    }
+
+    fn cron(v: serde_json::Value) -> CronParams {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn cron_user_is_checked() {
+        let p = plan_cron(&cron(
+            json!({"server": "s", "action": "list", "user": "www-data"}),
+        ));
+        assert_eq!(
+            p.unwrap().command,
+            "crontab -u www-data -l 2>/dev/null || echo '(no crontab)'"
+        );
+        for bad in ["root; touch /tmp/x", "$(id)", "Root", "a b"] {
+            let r = plan_cron(&cron(json!({"server": "s", "action": "list", "user": bad})));
+            assert!(r.is_err(), "{bad}");
+        }
+        let add = plan_cron(&cron(
+            json!({"server": "s", "action": "add", "entry": "* * * * * x"}),
+        ));
+        assert_eq!(add.unwrap().class, Class::W);
+    }
 }
