@@ -364,6 +364,7 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_write_is_reported_not_raised() {
         let log = AuditLog::default();
