@@ -257,6 +257,7 @@ impl ProxyLink {
 
     /// True when this process has taken over as owner.
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub async fn is_owner(&self) -> bool {
         matches!(*self.state.lock().await, LinkState::Owner)
     }
