@@ -16,7 +16,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::inventory::{self, Resolved};
+use crate::inventory::{self, Resolved, Server};
 use crate::policy::{shell_quote, Class, Plan};
 use crate::server::{note_exit, Endpoint, SshMcpServer};
 
@@ -173,35 +173,74 @@ fn remote_arg(path: &str) -> String {
 }
 
 /// How the system ssh reaches the server.
-struct Transport<'a> {
-    ssh: &'a str,
-    config: Option<&'a Path>,
-    host: &'a str,
-    port: u16,
-    user: &'a str,
-    keys: &'a [PathBuf],
+#[derive(Debug, PartialEq, Eq)]
+struct Transport {
+    /// What ssh is asked for: the alias, so its `Host` block applies, or the
+    /// address.
+    host: String,
+    /// `-o HostName=`: the inventory address of a server that also has an alias.
+    host_name: Option<String>,
+    port: Option<u16>,
+    user: Option<String>,
+    keys: Vec<PathBuf>,
     use_agent: bool,
+}
+
+/// With the alias, `~/.ssh/config` supplies everything (ProxyJump,
+/// IdentitiesOnly and so on) and only the inventory's own values are added. A
+/// server with `host` and no `ssh_alias` of its own is reached by address, with
+/// the port, user and keys of `endpoint()`.
+fn transport(server: &Server, ep: Endpoint) -> Transport {
+    let by_address = server.host.is_some() && server.ssh_alias == server.name;
+    if by_address {
+        Transport {
+            host: ep.host,
+            host_name: None,
+            port: Some(ep.port),
+            user: ep.user,
+            keys: ep
+                .identity_files
+                .into_iter()
+                .filter(|k| k.exists())
+                .collect(),
+            use_agent: server.use_agent,
+        }
+    } else {
+        Transport {
+            host: server.ssh_alias.clone(),
+            host_name: server.host.clone(),
+            port: server.port,
+            user: server.user.clone(),
+            keys: server.identity_file.iter().cloned().collect(),
+            use_agent: server.use_agent,
+        }
+    }
 }
 
 /// The rsync argument list. `local` is already expanded and absolute.
 fn rsync_args(
+    ssh: &str,
+    config: Option<&Path>,
     t: &Transport,
     direction: Direction,
     local: &str,
     remote: &str,
     p: &SshSyncParams,
 ) -> Vec<String> {
-    let mut rsh = vec![t.ssh.to_string()];
-    if let Some(config) = t.config {
+    let mut rsh = vec![ssh.to_string()];
+    if let Some(config) = config {
         rsh.extend(["-F".into(), config.display().to_string()]);
     }
-    rsh.extend([
-        "-p".into(),
-        t.port.to_string(),
-        "-l".into(),
-        t.user.to_string(),
-    ]);
-    for key in t.keys {
+    if let Some(name) = &t.host_name {
+        rsh.extend(["-o".into(), format!("HostName={name}")]);
+    }
+    if let Some(port) = t.port {
+        rsh.extend(["-p".into(), port.to_string()]);
+    }
+    if let Some(user) = &t.user {
+        rsh.extend(["-l".into(), user.clone()]);
+    }
+    for key in &t.keys {
         rsh.extend(["-i".into(), key.display().to_string()]);
     }
     rsh.extend(["-o".into(), "BatchMode=yes".into()]);
@@ -230,7 +269,7 @@ fn rsync_args(
     let host = if t.host.contains(':') {
         format!("[{}]", t.host)
     } else {
-        t.host.to_string()
+        t.host.clone()
     };
     let remote = format!("{host}:{}", remote_arg(remote));
     match direction {
@@ -293,19 +332,26 @@ struct Run {
     stderr: String,
 }
 
-async fn run_rsync(args: &[String], timeout: Duration) -> Result<Run, String> {
+fn rsync_command(args: &[String]) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("rsync");
     cmd.args(args)
         // The stats labels are parsed.
         .env("LC_ALL", "C")
-        // rsync 3.2.4+ escapes remote paths itself; `remote_arg` already did.
-        // Older builds and openrsync ignore these variables.
+        // GNU rsync 3.2.4+ would escape the remote path a second time after
+        // `remote_arg`; these keep its old behaviour. Its own escaping is not
+        // used: it leaves wildcards open, so `x [1]` would match `x 1`.
+        // Older builds and openrsync ignore the variables.
         .env("RSYNC_OLD_ARGS", "1")
         .env("RSYNC_PROTECT_ARGS", "0")
         .stdin(Stdio::null())
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
+    cmd
+}
+
+async fn run_rsync(args: &[String], timeout: Duration) -> Result<Run, String> {
+    let mut cmd = rsync_command(args);
     let out = tokio::time::timeout(timeout, cmd.output())
         .await
         .map_err(|_| {
@@ -333,18 +379,8 @@ impl SshMcpServer {
                     .into(),
             ));
         };
-        let ep: Endpoint = self.endpoint(&server).await;
-        let Some(user) = ep.user else {
-            return Err(invalid(format!("no username for '{}'", server.name)));
-        };
-        if ep.host.starts_with('-') {
-            return Err(invalid(format!("invalid host {:?}", ep.host)));
-        }
-        let keys: Vec<PathBuf> = ep
-            .identity_files
-            .into_iter()
-            .filter(|k| k.exists())
-            .collect();
+        let ep = self.endpoint(&server).await;
+        let has_key = ep.identity_files.iter().any(|k| k.exists());
         let has_password = inventory::env_secrets(&server.name).0.is_some();
         let agent = server.use_agent && std::env::var_os("SSH_AUTH_SOCK").is_some();
         let password_hint = format!(
@@ -354,21 +390,24 @@ impl SshMcpServer {
             server.name,
             inventory::env_stem(&server.name)
         );
-        if has_password && keys.is_empty() && !agent {
+        if has_password && !has_key && !agent {
             return Ok(CallToolResult::error(vec![Content::text(password_hint)]));
+        }
+        let transport = transport(&server, ep);
+        if transport.host.starts_with('-') {
+            return Err(invalid(format!("invalid host {:?}", transport.host)));
         }
 
         let local = inventory::expand_home(paths.local).display().to_string();
-        let transport = Transport {
+        let args = rsync_args(
             ssh,
-            config: self.ssh_config.as_deref(),
-            host: &ep.host,
-            port: ep.port,
-            user: &user,
-            keys: &keys,
-            use_agent: server.use_agent,
-        };
-        let args = rsync_args(&transport, paths.direction, &local, paths.remote, p);
+            self.ssh_config.as_deref(),
+            &transport,
+            paths.direction,
+            &local,
+            paths.remote,
+            p,
+        );
         let start = std::time::Instant::now();
         let run = run_rsync(&args, Duration::from_millis(p.timeout))
             .await
@@ -467,16 +506,23 @@ mod tests {
         }));
         let keys = [PathBuf::from("/k d/id's")];
         let t = Transport {
-            ssh: "ssh",
-            config: None,
-            host: "10.0.0.1",
-            port: 2222,
-            user: "deploy",
-            keys: &keys,
+            host: "10.0.0.1".into(),
+            host_name: None,
+            port: Some(2222),
+            user: Some("deploy".into()),
+            keys: keys.to_vec(),
             use_agent: true,
         };
         assert_eq!(
-            rsync_args(&t, Direction::Push, "/a b/", "/srv/it's here", &p),
+            rsync_args(
+                "ssh",
+                None,
+                &t,
+                Direction::Push,
+                "/a b/",
+                "/srv/it's here",
+                &p
+            ),
             [
                 "-avz",
                 "--stats",
@@ -492,16 +538,80 @@ mod tests {
             ]
         );
         let t = Transport {
-            host: "::1",
+            host: "::1".into(),
             use_agent: false,
-            keys: &[],
+            keys: Vec::new(),
             ..t
         };
-        let args = rsync_args(&t, Direction::Pull, "/l", "~/x y", &p);
+        let args = rsync_args("ssh", None, &t, Direction::Pull, "/l", "~/x y", &p);
         assert!(args
             .iter()
             .any(|a| a.ends_with("-o IdentityAgent=none") && !a.contains("StrictHostKey")));
         assert_eq!(args[args.len() - 2..], ["[::1]:'x y'", "/l"]);
+    }
+
+    #[test]
+    fn the_alias_is_the_host_unless_the_server_has_only_an_address() {
+        let endpoint = || Endpoint {
+            host: "10.0.0.1".into(),
+            port: 2200,
+            user: Some("from-config".into()),
+            identity_files: Vec::new(),
+        };
+        let rsh = |server: &Server| {
+            let t = transport(server, endpoint());
+            let p = sync("local:/a", "remote:/b");
+            let args = rsync_args("ssh", None, &t, Direction::Push, "/a", "/b", &p);
+            let e = args.iter().position(|a| a == "-e").unwrap();
+            (args[e + 1].clone(), args.last().unwrap().clone())
+        };
+        let options = "-o BatchMode=yes -o ConnectTimeout=10";
+
+        let mut s = Server::from_alias("web", &Default::default());
+        assert_eq!(rsh(&s), (format!("ssh {options}"), "web:'/b'".into()));
+
+        s.port = Some(22);
+        s.user = Some("deploy".into());
+        s.identity_file = Some("/k/id".into());
+        assert_eq!(
+            rsh(&s),
+            (
+                format!("ssh -p 22 -l deploy -i /k/id {options}"),
+                "web:'/b'".into()
+            )
+        );
+
+        // `host` and no alias: the address, with what endpoint() resolved.
+        s.host = Some("10.0.0.1".into());
+        assert_eq!(
+            rsh(&s),
+            (
+                format!("ssh -p 2200 -l from-config {options}"),
+                "10.0.0.1:'/b'".into()
+            )
+        );
+
+        // Both: the alias block applies, the inventory address wins.
+        s.ssh_alias = "web-jump".into();
+        assert_eq!(
+            rsh(&s),
+            (
+                format!("ssh -o HostName=10.0.0.1 -p 22 -l deploy -i /k/id {options}"),
+                "web-jump:'/b'".into()
+            )
+        );
+    }
+
+    #[test]
+    fn gnu_rsync_must_not_escape_the_quoted_path_again() {
+        let cmd = rsync_command(&[]);
+        let env: Vec<_> = cmd.as_std().get_envs().collect();
+        for (name, value) in [("RSYNC_OLD_ARGS", "1"), ("RSYNC_PROTECT_ARGS", "0")] {
+            assert!(
+                env.contains(&(name.as_ref(), Some(value.as_ref()))),
+                "{env:?}"
+            );
+        }
     }
 
     #[test]
