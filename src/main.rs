@@ -3,6 +3,7 @@ use rmcp::{transport::stdio, ServiceExt};
 use tracing_subscriber::{fmt, EnvFilter};
 
 mod broker;
+mod inventory;
 mod server;
 mod ssh_config;
 mod state;
@@ -20,7 +21,7 @@ async fn main() -> Result<()> {
         .with_ansi(false)
         .init();
 
-    tracing::info!("Starting SSH-Connect MCP Server");
+    tracing::info!("Starting ssh-mcp server");
 
     // Elect a broker role so multiple instances share one set of live sessions.
     let server = match broker::elect().await {

@@ -1,5 +1,4 @@
 use crate::server::SshMcpServer;
-use crate::state::exec_command;
 use rmcp::{
     handler::server::wrapper::Parameters,
     model::{CallToolResult, Content},
@@ -21,8 +20,10 @@ fn invalid_err(msg: impl ToString) -> ErrorData {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct FileReadParams {
-    /// Active connection ID from ssh_connect
-    connection_id: String,
+    /// Server name from ssh_list_servers (inventory server or ~/.ssh/config
+    /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
+    #[serde(alias = "connectionId")]
+    server: String,
     /// Remote file path to read
     path: String,
     /// Limit output to this many lines (optional)
@@ -38,8 +39,10 @@ struct FileReadParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct FileOpsParams {
-    /// Active connection ID from ssh_connect
-    connection_id: String,
+    /// Server name from ssh_list_servers (inventory server or ~/.ssh/config
+    /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
+    #[serde(alias = "connectionId")]
+    server: String,
     /// Operation: delete | mkdir | chmod | chown | find | copy | move
     action: String,
     /// Source path
@@ -63,8 +66,10 @@ struct FileOpsParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct CronParams {
-    /// Active connection ID from ssh_connect
-    connection_id: String,
+    /// Server name from ssh_list_servers (inventory server or ~/.ssh/config
+    /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
+    #[serde(alias = "connectionId")]
+    server: String,
     /// Action: list | add | remove
     action: String,
     /// Run as this user (requires sudo); omit for current user
@@ -89,10 +94,6 @@ impl SshMcpServer {
         &self,
         Parameters(params): Parameters<FileReadParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let conn_arc = self.pool.get(&params.connection_id).await.ok_or_else(|| {
-            invalid_err(format!("No active connection: '{}'", params.connection_id))
-        })?;
-
         let sudo = if params.sudo { "sudo " } else { "" };
         let path = shell_quote(&params.path);
 
@@ -102,10 +103,7 @@ impl SshMcpServer {
             Some(n) => format!("{sudo}head -n {n} {path}"),
         };
 
-        let mut conn = conn_arc.lock().await;
-        let (exit_code, stdout, stderr) = exec_command(&mut conn.handle, &cmd, 30_000)
-            .await
-            .map_err(|e| internal_err(e.to_string()))?;
+        let (exit_code, stdout, stderr) = self.exec(&params.server, &cmd, 30_000).await?;
 
         if exit_code != 0 && stdout.is_empty() {
             return Err(internal_err(format!(
@@ -129,10 +127,6 @@ impl SshMcpServer {
         &self,
         Parameters(params): Parameters<FileOpsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let conn_arc = self.pool.get(&params.connection_id).await.ok_or_else(|| {
-            invalid_err(format!("No active connection: '{}'", params.connection_id))
-        })?;
-
         let sudo = if params.sudo { "sudo " } else { "" };
         let r = if params.recursive { " -r" } else { "" };
         let r_upper = if params.recursive { " -R" } else { "" };
@@ -184,10 +178,7 @@ impl SshMcpServer {
             }
         };
 
-        let mut conn = conn_arc.lock().await;
-        let (exit_code, stdout, stderr) = exec_command(&mut conn.handle, &cmd, 30_000)
-            .await
-            .map_err(|e| internal_err(e.to_string()))?;
+        let (exit_code, stdout, stderr) = self.exec(&params.server, &cmd, 30_000).await?;
 
         Ok(CallToolResult::success(vec![Content::text(format!(
             "exit_code: {}\n{}{}",
@@ -208,10 +199,6 @@ impl SshMcpServer {
         &self,
         Parameters(params): Parameters<CronParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let conn_arc = self.pool.get(&params.connection_id).await.ok_or_else(|| {
-            invalid_err(format!("No active connection: '{}'", params.connection_id))
-        })?;
-
         let user_flag = match (&params.user, params.sudo) {
             (Some(u), true) => format!("sudo crontab -u {} ", u),
             (Some(u), false) => format!("crontab -u {} ", u),
@@ -248,10 +235,7 @@ impl SshMcpServer {
             }
         };
 
-        let mut conn = conn_arc.lock().await;
-        let (exit_code, stdout, stderr) = exec_command(&mut conn.handle, &cmd, 15_000)
-            .await
-            .map_err(|e| internal_err(e.to_string()))?;
+        let (exit_code, stdout, stderr) = self.exec(&params.server, &cmd, 15_000).await?;
 
         Ok(CallToolResult::success(vec![Content::text(format!(
             "exit_code: {}\n{}{}",

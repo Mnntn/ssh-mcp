@@ -22,13 +22,14 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::server::SshMcpServer;
-use crate::state::{exec_command, SshConnection};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HealthCheckParams {
-    /// Active connection ID from ssh_connect.
-    connection_id: String,
+    /// Server name from ssh_list_servers (inventory server or ~/.ssh/config
+    /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
+    #[serde(alias = "connectionId")]
+    server: String,
     /// Domains to check cert-expiry and HTTP status for. If omitted, derived from
     /// the Let's Encrypt live certs on the host.
     #[serde(default)]
@@ -39,16 +40,17 @@ pub struct HealthCheckParams {
     categories: Vec<String>,
 }
 
-fn invalid_err(msg: impl ToString) -> ErrorData {
-    ErrorData::invalid_params(msg.to_string(), None)
-}
-
 /// Run a command, returning combined output or a short error string (never fails
 /// the whole health check — a single broken probe shouldn't sink the report).
-async fn run(conn: &mut SshConnection, cmd: &str, timeout_ms: u64) -> Result<String, String> {
-    match exec_command(&mut conn.handle, cmd, timeout_ms).await {
+async fn run(
+    srv: &SshMcpServer,
+    server: &str,
+    cmd: &str,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    match srv.exec(server, cmd, timeout_ms).await {
         Ok((_code, out, err)) => Ok(if out.is_empty() { err } else { out }),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(e.message.to_string()),
     }
 }
 
@@ -106,19 +108,17 @@ fn num_or_str(v: &str) -> Value {
 #[tool_router(router = health_tool_router, vis = "pub(crate)")]
 impl SshMcpServer {
     #[tool(
-        description = "Run the standard VPS health battery over an existing ssh_connect connection and return structured JSON across system, security, ssl_web, and maintenance. Pair with the vps-health-report skill to score and render an HTML report. Optional: domains[] (else derived from certbot), categories[] to limit scope."
+        description = "Run the standard VPS health battery on a server (connects on first use) and return structured JSON across system, security, ssl_web, and maintenance. Pair with the vps-health-report skill to score and render an HTML report. Optional: domains[] (else derived from certbot), categories[] to limit scope."
     )]
     async fn vps_health_check(
         &self,
         Parameters(params): Parameters<HealthCheckParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let conn_arc = self.pool.get(&params.connection_id).await.ok_or_else(|| {
-            invalid_err(format!("No active connection: '{}'", params.connection_id))
-        })?;
+        // Fail the whole call on an unknown or refused name, before any probe.
+        self.resolve(&params.server).await?;
 
         let want =
             |c: &str| params.categories.is_empty() || params.categories.iter().any(|x| x == c);
-        let mut conn = conn_arc.lock().await;
         let mut report = Map::new();
 
         // ── system ───────────────────────────────────────────────────────────
@@ -139,7 +139,7 @@ for s in nginx mariadb mysql php8.3-fpm php8.2-fpm php-fpm docker redis-server f
   fi
 done
 "#;
-            let mut sys = match run(&mut conn, script, 45_000).await {
+            let mut sys = match run(self, &params.server, script, 45_000).await {
                 Ok(raw) => parse_lines(&raw),
                 Err(e) => err_obj(&e),
             };
@@ -147,7 +147,8 @@ done
                 "failed_units_detail".into(),
                 Value::String(
                     run(
-                        &mut conn,
+                        self,
+                        &params.server,
                         "systemctl --failed --no-legend --plain 2>/dev/null || true",
                         15_000,
                     )
@@ -159,7 +160,8 @@ done
                 "top_processes".into(),
                 Value::String(
                     run(
-                        &mut conn,
+                        self,
+                        &params.server,
                         "ps -eo pcpu,pmem,comm --sort=-pcpu 2>/dev/null | head -6",
                         15_000,
                     )
@@ -180,7 +182,7 @@ echo "fail2ban=$(systemctl is-active fail2ban 2>/dev/null)"
 b=$(grep -rhoE '^[[:space:]]*bind-address[[:space:]]*=.*' /etc/mysql/ 2>/dev/null | head -1 | awk -F= '{gsub(/ /,"",$2);print $2}'); echo "mysql_bind=${b:-unknown}"
 echo "security_updates=$(apt-get -s upgrade 2>/dev/null | grep -i '^Inst' | grep -ci secur)"
 "#;
-            let sec = match run(&mut conn, script, 45_000).await {
+            let sec = match run(self, &params.server, script, 45_000).await {
                 Ok(raw) => parse_lines(&raw),
                 Err(e) => err_obj(&e),
             };
@@ -207,7 +209,7 @@ done
 "#,
                 domain_list = domain_list
             );
-            let ssl = match run(&mut conn, &script, 60_000).await {
+            let ssl = match run(self, &params.server, &script, 60_000).await {
                 Ok(raw) => parse_lines(&raw),
                 Err(e) => err_obj(&e),
             };
@@ -220,7 +222,7 @@ done
 echo "pending_updates=$(apt-get -s upgrade 2>/dev/null | grep -c '^Inst')"
 echo "reboot_required=$(test -f /var/run/reboot-required && echo true || echo false)"
 "#;
-            let mut maint = match run(&mut conn, script, 45_000).await {
+            let mut maint = match run(self, &params.server, script, 45_000).await {
                 Ok(raw) => parse_lines(&raw),
                 Err(e) => err_obj(&e),
             };
@@ -228,7 +230,8 @@ echo "reboot_required=$(test -f /var/run/reboot-required && echo true || echo fa
                 "reboot_pkgs".into(),
                 Value::String(
                     run(
-                        &mut conn,
+                        self,
+                        &params.server,
                         "cat /var/run/reboot-required.pkgs 2>/dev/null | tr '\\n' ' '",
                         10_000,
                     )
@@ -238,17 +241,17 @@ echo "reboot_required=$(test -f /var/run/reboot-required && echo true || echo fa
             );
             maint.insert(
                 "recent_errors".into(),
-                Value::String(run(&mut conn, "(tail -n 40 /var/log/nginx/error.log 2>/dev/null; journalctl -p err -n 30 --no-pager 2>/dev/null) | tail -n 40", 20_000).await.unwrap_or_default()),
+                Value::String(run(self, &params.server, "(tail -n 40 /var/log/nginx/error.log 2>/dev/null; journalctl -p err -n 30 --no-pager 2>/dev/null) | tail -n 40", 20_000).await.unwrap_or_default()),
             );
             maint.insert(
                 "backups".into(),
-                Value::String(run(&mut conn, "ls -lt /root/backups /var/backups /home/*/backups 2>/dev/null | head -12 || echo 'no standard backup dirs found'", 15_000).await.unwrap_or_default()),
+                Value::String(run(self, &params.server, "ls -lt /root/backups /var/backups /home/*/backups 2>/dev/null | head -12 || echo 'no standard backup dirs found'", 15_000).await.unwrap_or_default()),
             );
             report.insert("maintenance".into(), Value::Object(maint));
         }
 
         Ok(json_result(json!({
-            "connection": params.connection_id,
+            "server": params.server,
             "categories": if params.categories.is_empty() {
                 json!(["system","security","ssl_web","maintenance"])
             } else { json!(params.categories) },
