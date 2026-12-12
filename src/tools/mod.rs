@@ -1,5 +1,6 @@
 pub mod extras_tools;
 pub mod file_tools;
+pub mod group_tools;
 pub mod health_tools;
 pub mod service_tools;
 pub mod ssh_tools;
@@ -60,6 +61,8 @@ pub(crate) fn plan_call(name: &str, args: &Map<String, Value>) -> Result<Planned
         "ssh_connect" => local("ssh_connect"),
         "ssh_disconnect" => local("ssh_disconnect"),
         "ssh_exec" => remote!(SshExecParams, ok(plan_exec)),
+        // No single server: the tool checks each member of the group.
+        "ssh_execute_group" => local("ssh_execute_group"),
         "ssh_upload_file" => remote!(SshUploadParams, ok(plan_upload)),
         "ssh_download_file" => remote!(SshDownloadParams, ok(plan_download)),
         "ssh_list_files" => remote!(SshListParams, ok(plan_list)),
