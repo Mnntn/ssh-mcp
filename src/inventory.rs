@@ -207,6 +207,8 @@ pub struct ServerError {
     pub ssh_alias: String,
     pub host: Option<String>,
     pub port: Option<u16>,
+    /// So that a group shows a broken member instead of skipping it.
+    pub groups: Vec<String>,
 }
 
 /// A parsed inventory file.
@@ -340,6 +342,15 @@ fn placeholder(name: &str, body: &toml::Value) -> ServerError {
             .get("port")
             .and_then(|v| v.as_integer())
             .and_then(|p| u16::try_from(p).ok()),
+        groups: body
+            .get("groups")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|g| g.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 

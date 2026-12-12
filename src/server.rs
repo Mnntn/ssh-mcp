@@ -1,12 +1,13 @@
 use rmcp::{
     handler::server::router::tool::ToolRouter, handler::server::tool::ToolCallContext, model::*,
-    service::RequestContext, tool_handler, RoleServer, ServerHandler,
+    service::RequestContext, tool_handler, Peer, RoleServer, ServerHandler,
 };
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use russh_sftp::client::SftpSession;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -14,7 +15,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use crate::audit::AuditLog;
 use crate::confirm::{self, Outcome};
 use crate::inventory::{self, InventoryStore, LoadState, Resolved, Server, ADHOC_PREFIX};
-use crate::policy::{self, Decision, Settings};
+use crate::policy::{self, Decision, Plan, Settings};
 use crate::ssh_config::{self, Credentials, HostDefaults};
 use crate::state::{
     client_config, exec_command, host_key_policy, ConnectionPool, ExecError, SshConnection,
@@ -68,6 +69,7 @@ impl SshMcpServer {
             + Self::health_tool_router()
             + Self::sync_tool_router()
             + Self::tunnel_tool_router()
+            + Self::group_tool_router()
     }
 
     /// Build an Owner server with fresh local state.
@@ -428,7 +430,7 @@ impl SshMcpServer {
     }
 
     /// The owner's `tools/call` with the policy in front (ADR 2.5):
-    /// plan, resolve, decide, confirm, audit `decision`, run, audit `result`.
+    /// plan, resolve, then [`Self::checked_run`].
     pub(crate) async fn guarded_call(
         &self,
         request: CallToolRequestParams,
@@ -437,25 +439,65 @@ impl SshMcpServer {
         let args = request.arguments.clone().unwrap_or_default();
         let planned = crate::tools::plan_call(&request.name, &args).map_err(invalid_err)?;
         let Some(server) = planned.server else {
-            // Local tools do not reach a server.
+            // Local tools do not reach a server. `ssh_execute_group` checks
+            // each of its servers itself.
             let tcc = ToolCallContext::new(self, request, context);
             return self.tool_router.call(tcc).await;
         };
-        let plan = planned.plan;
+        let tool = request.name.to_string();
+        let peer = context.peer.clone();
+        let tcc = ToolCallContext::new(self, request, context);
+        let call = PolicyCall {
+            server: &server,
+            tool: &tool,
+            plan: &planned.plan,
+            args: &args,
+            peer: &peer,
+            group: None,
+        };
+        match self.checked_run(call, self.tool_router.call(tcc)).await? {
+            Checked::Ran(result) => result,
+            Checked::Denied { mode, reason } => Ok(CallToolResult::error(vec![Content::text(
+                format!("policy: {server} ({mode}): {reason}"),
+            )])),
+        }
+    }
 
-        let resolved = self.resolve(&server).await?;
+    /// The policy step of one call to one server: resolve, decide, confirm,
+    /// audit `decision`, run, audit `result`. `run` is polled only when the
+    /// call is allowed. `Err` means the server could not be resolved.
+    pub(crate) async fn checked_run<T: Audited>(
+        &self,
+        call: PolicyCall<'_>,
+        run: impl Future<Output = Result<T, ErrorData>>,
+    ) -> Result<Checked<T>, ErrorData> {
+        let PolicyCall {
+            server,
+            tool,
+            plan,
+            args,
+            peer,
+            group,
+        } = call;
+        let resolved = self.resolve(server).await?;
         let state = self.inventory.current();
         let target = self.target_of(&resolved, &state).map_err(invalid_err)?;
         let s = &target.settings;
 
         let id = confirm::request_id();
         let mut confirm_info = Value::Null;
-        let (decision, reason) = match policy::decide(s, &plan) {
+        let (decision, reason) = match policy::decide(s, plan) {
             Decision::Allow(r) => ("allow", r),
             Decision::Deny(r) => ("deny", r),
             Decision::Ask(r) => {
-                let msg = policy::confirm_message(s, &request.name, &plan, &r, &id);
-                let (outcome, ms) = confirm::ask(&context.peer, msg, confirm::TIMEOUT).await;
+                let msg = policy::confirm_message(s, tool, plan, &r, &id);
+                // A group asks one question at a time, so that a queued
+                // question does not use up its timeout.
+                let _turn = match group {
+                    Some(g) => Some(g.asking.lock().await),
+                    None => None,
+                };
+                let (outcome, ms) = confirm::ask(peer, msg, confirm::TIMEOUT).await;
                 confirm_info = json!({"result": outcome.result(), "ms": ms});
                 if outcome == Outcome::Accepted {
                     ("confirmed", r)
@@ -473,14 +515,14 @@ impl SshMcpServer {
                     o.remove(k);
                 }
             }
-            let client = context.peer.peer_info().map(|i| i.client_info.name.clone());
-            let record = json!({
+            let client = peer.peer_info().map(|i| i.client_info.name.clone());
+            let mut record = json!({
                 "id": id,
                 "ts": crate::audit::now(),
                 "phase": "decision",
                 "server": s.server,
                 "source": target.source,
-                "tool": request.name,
+                "tool": tool,
                 "action": plan.action,
                 "class": plan.class.as_str(),
                 "mode": s.mode.as_str(),
@@ -492,24 +534,25 @@ impl SshMcpServer {
                 "client": client,
                 "pid": std::process::id(),
             });
+            if let Some(g) = group {
+                record["group_id"] = json!(g.id);
+            }
             if let Value::Object(o) = record {
                 self.audit.write(&audit_path, &o);
             }
         }
 
         if !matches!(decision, "allow" | "confirmed") {
-            return Ok(CallToolResult::error(vec![Content::text(format!(
-                "policy: {} ({}): {reason}",
-                s.server,
-                s.mode.as_str()
-            ))]));
+            return Ok(Checked::Denied {
+                mode: s.mode.as_str(),
+                reason,
+            });
         }
 
         let start = std::time::Instant::now();
-        let tcc = ToolCallContext::new(self, request, context);
         let (result, exit) = LAST_EXIT
             .scope(std::cell::Cell::new(None), async {
-                let r = self.tool_router.call(tcc).await;
+                let r = run.await;
                 (r, LAST_EXIT.with(|c| c.get()))
             })
             .await;
@@ -517,16 +560,9 @@ impl SshMcpServer {
         if target.audit {
             let error = match &result {
                 Err(e) => Some(e.message.to_string()),
-                Ok(r) if r.is_error == Some(true) => Some(
-                    r.content
-                        .iter()
-                        .filter_map(|c| c.as_text().map(|t| t.text.clone()))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                ),
-                Ok(_) => None,
+                Ok(r) => r.audit_error(),
             };
-            let record = json!({
+            let mut record = json!({
                 "id": id,
                 "ts": crate::audit::now(),
                 "phase": "result",
@@ -535,13 +571,69 @@ impl SshMcpServer {
                 "duration_ms": start.elapsed().as_millis() as u64,
                 "error": error.map(|e| crate::audit::mask_text(&e)),
             });
+            if let Some(g) = group {
+                record["group_id"] = json!(g.id);
+            }
             if let Value::Object(o) = record {
                 self.audit.write(&audit_path, &o);
             }
         }
-        result
+        Ok(Checked::Ran(result))
     }
 }
+
+/// One call to one server, as [`SshMcpServer::checked_run`] checks it.
+pub(crate) struct PolicyCall<'a> {
+    pub server: &'a str,
+    pub tool: &'a str,
+    /// What `run` will do.
+    pub plan: &'a Plan,
+    /// Tool arguments, for the audit log.
+    pub args: &'a Map<String, Value>,
+    pub peer: &'a Peer<RoleServer>,
+    /// The group this call is a part of.
+    pub group: Option<&'a GroupCall>,
+}
+
+/// What the calls of one `ssh_execute_group` share.
+pub(crate) struct GroupCall {
+    /// `group_id` of their audit lines.
+    pub id: String,
+    /// Held while one of them asks the human.
+    pub asking: Mutex<()>,
+}
+
+/// What came of [`SshMcpServer::checked_run`].
+pub(crate) enum Checked<T> {
+    /// The policy or the human refused.
+    Denied {
+        mode: &'static str,
+        reason: String,
+    },
+    Ran(Result<T, ErrorData>),
+}
+
+/// The error text a successful return still carries, for the audit log.
+pub(crate) trait Audited {
+    fn audit_error(&self) -> Option<String> {
+        None
+    }
+}
+
+impl Audited for CallToolResult {
+    fn audit_error(&self) -> Option<String> {
+        (self.is_error == Some(true)).then(|| {
+            self.content
+                .iter()
+                .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+    }
+}
+
+/// Exit code, stdout, stderr of [`SshMcpServer::exec`].
+impl Audited for (i32, String, String) {}
 
 fn target_key(target: &Resolved) -> &str {
     match target {
@@ -635,7 +727,7 @@ impl ServerHandler for SshMcpServer {
              Call ssh_list_servers to see server names, then pass `server` (a name) to any tool: \
              the connection opens on first use, no ssh_connect needed. \
              ssh_connect is only for one-off hosts that are not configured; it returns an adhoc- ID. \
-             Tools: ssh_exec (exit codes), \
+             Tools: ssh_exec (exit codes), ssh_execute_group (one command on an inventory group), \
              ssh_upload_file/ssh_download_file/ssh_list_files (SFTP), ssh_sync (rsync), \
              vps_system_stats, vps_logs, vps_process, vps_file_read, vps_file_ops, vps_cron, vps_docker, \
              ubuntu_service_control, vps_health_check (one-call structured health battery). \
@@ -933,6 +1025,7 @@ mod policy_tests {
     /// Servers of the test inventory, all at the in-process SSH server.
     const SERVERS: &str = r#"
 [servers.ro]
+groups = ["pair"]
 mode = "readonly"
 deny_patterns = ['^cat /etc/shadow']
 
@@ -942,17 +1035,20 @@ allow_patterns = ['^uptime$', "^systemctl (status|restart) 'app'$"]
 deny_patterns = ['restart']
 
 [servers.uw]
+groups = ["ask"]
 mode = "unrestricted"
 confirm = "writes"
 allow_patterns = ['^uptime$']
 deny_patterns = ['(?i)drop\s+database']
 
 [servers.un]
+groups = ["pair"]
 mode = "unrestricted"
 confirm = "never"
 deny_patterns = ['^rm -rf /$']
 
 [servers.bad]
+groups = ["broken"]
 mode = "restricted"
 allow_patterns = ['^ls(']
 "#;
@@ -1276,6 +1372,112 @@ allow_patterns = ['^ls(']
         check_audit(&rig).await;
         let lines = audit_lines(&rig);
         assert!(lines.iter().any(|l| l["client"] == "ssh-mcp-proxy"));
+        std::fs::remove_dir_all(&rig.dir).ok();
+    }
+
+    /// `ssh_execute_group` and its answer.
+    async fn group(c: &RunningService<RoleClient, Human>, args: Value) -> Value {
+        serde_json::from_str(&call(c, "ssh_execute_group", args).await.unwrap()).unwrap()
+    }
+
+    fn statuses(answer: &Value) -> Vec<(&str, &str)> {
+        answer["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["server"].as_str().unwrap(), r["status"].as_str().unwrap()))
+            .collect()
+    }
+
+    /// The case of #23, direct and through the broker proxy.
+    #[tokio::test]
+    async fn a_group_checks_the_policy_of_each_server() {
+        for proxied in [false, true] {
+            let mut rig = rig("g").await;
+            let c = if proxied {
+                via_proxy(&mut rig, human(None)).await
+            } else {
+                direct(&mut rig, human(None)).await
+            };
+            let out = group(&c, json!({"group": "pair", "command": "touch /tmp/x"})).await;
+            assert_eq!(statuses(&out), [("ro", "denied"), ("un", "allowed")]);
+            let (ro, un) = (&out["results"][0], &out["results"][1]);
+            assert!(ro["reason"].as_str().unwrap().contains("readonly"), "{ro}");
+            assert_eq!(un["exit_code"], 0);
+            assert_eq!(un["stdout"], "touch /tmp/x");
+            assert_eq!(un["stderr"], "");
+            assert_eq!(execs(&rig), 1, "only the unrestricted server ran it");
+
+            let lines = audit_lines(&rig);
+            assert_eq!(lines.len(), 3, "{lines:?}");
+            assert!(lines.iter().all(|l| l["group_id"] == out["group_id"]));
+            let decisions: Vec<(&str, &str)> = lines
+                .iter()
+                .filter(|l| l["phase"] == "decision")
+                .map(|l| {
+                    assert_eq!(l["tool"], "ssh_execute_group");
+                    assert_eq!(l["command"], "touch /tmp/x");
+                    (
+                        l["server"].as_str().unwrap(),
+                        l["decision"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            assert!(decisions.contains(&("ro", "deny")), "{decisions:?}");
+            assert!(decisions.contains(&("un", "allow")), "{decisions:?}");
+            std::fs::remove_dir_all(&rig.dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sequential_group_stops_on_error() {
+        let mut rig = rig("q").await;
+        let c = direct(&mut rig, human(None)).await;
+        let args = json!({"group": "pair", "command": "touch /tmp/x",
+                          "strategy": "sequential", "stopOnError": true});
+        let out = group(&c, args).await;
+        assert_eq!(statuses(&out), [("ro", "denied"), ("un", "skipped")]);
+        assert_eq!(out["summary"]["skipped"], 1);
+        assert_eq!(execs(&rig), 0);
+
+        // Without stopOnError the next step runs.
+        let args = json!({"group": "pair", "command": "touch /tmp/x",
+                          "strategy": "rolling", "delay": 1});
+        let out = group(&c, args).await;
+        assert_eq!(statuses(&out), [("ro", "denied"), ("un", "allowed")]);
+        assert_eq!(execs(&rig), 1);
+        std::fs::remove_dir_all(&rig.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_group_does_not_skip_confirmation_or_broken_entries() {
+        let mut rig = rig("c").await;
+        let no = human(Some(ElicitationAction::Decline));
+        let c = direct(&mut rig, no.clone()).await;
+        let out = group(&c, json!({"group": "ask", "command": "echo hi"})).await;
+        assert_eq!(statuses(&out), [("uw", "denied")]);
+        assert_eq!(no.asked.lock().unwrap().len(), 1);
+        let out = group(&c, json!({"group": "broken", "command": "ls"})).await;
+        assert_eq!(statuses(&out), [("bad", "denied")]);
+        assert_eq!(execs(&rig), 0);
+        std::fs::remove_dir_all(&rig.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn an_unknown_group_is_refused() {
+        let mut rig = rig("u").await;
+        let c = direct(&mut rig, human(None)).await;
+        let e = call(
+            &c,
+            "ssh_execute_group",
+            json!({"group": "nope", "command": "uptime"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("unknown group 'nope'"), "{e}");
+        assert!(e.contains("pair"), "{e}");
+        assert_eq!(execs(&rig), 0);
+        assert!(!rig.audit.exists());
         std::fs::remove_dir_all(&rig.dir).ok();
     }
 

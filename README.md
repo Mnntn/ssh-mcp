@@ -102,6 +102,26 @@ host_key = "accept-new"
 
 `ssh_list_servers` показывает имя, источник, адрес, пользователя, описание, группы, поля политики, состояние соединения и ошибку конфигурации. Секретов в ответе нет.
 
+## Группы серверов
+
+`ssh_execute_group` выполняет одну команду на всех серверах группы. Группа — это все серверы инвентаря, у которых в `groups` есть её имя. Алиасы `~/.ssh/config` и разовые подключения в группы не входят. Если серверов с таким именем нет, вызов получает отказ.
+
+| Параметр | Значение |
+| --- | --- |
+| `group` | имя группы |
+| `command` | команда |
+| `strategy` | `parallel` (по умолчанию) — все сразу; `sequential` — по одному; `rolling` — шагами |
+| `batchSize` | для `rolling`: серверов в шаге, по умолчанию 1 |
+| `delay` | для `rolling`: пауза между шагами в миллисекундах, по умолчанию 0 |
+| `stopOnError` | пропустить оставшиеся серверы после отказа, ошибки или ненулевого кода выхода; в `parallel` не действует |
+| `timeout` | таймаут команды на каждом сервере, по умолчанию 60000 мс |
+
+Серверы идут в алфавитном порядке имён.
+
+Политика проверяется для каждого сервера отдельно, как при `ssh_exec` (класс C): один сервер может выполнить команду, а другой отклонить. Вопросы `confirm = "writes"` идут по одному. Журнал аудита получает свои строки на каждый сервер с общим полем `group_id`.
+
+Ответ — JSON с итогом и результатом по каждому серверу: `allowed` (`exit_code`, `stdout`, `stderr`, а при сбое `error`), `denied` (`reason`) или `skipped`.
+
 ## Туннели
 
 | Инструмент | Что делает |
@@ -139,7 +159,7 @@ host_key = "accept-new"
 
 - **R** — чтение: `vps_system_stats`, `vps_logs`, `vps_file_read`, `ssh_download_file`, `ssh_list_files`, `ssh_sync` с сервера или с `dryRun`, `vps_health_check`, а также действия чтения у `vps_process`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`.
 - **W** — запись, команду строит ssh-mcp: `ssh_upload_file` (проверяется как `sftp put '<путь>'`), `ssh_sync` на сервер, `vps_process kill`, `vps_file_ops` кроме `find`, `vps_cron add|remove`, `vps_docker start|stop|restart|pull`, `ubuntu_service_control start|stop|restart|reload|enable|disable`, `ssh_tunnel_create` (раздел «Туннели»).
-- **C** — команда агента: `ssh_exec`, `vps_docker exec`.
+- **C** — команда агента: `ssh_exec`, `ssh_execute_group` (на каждом сервере), `vps_docker exec`.
 - **L** — локальные: `ssh_list_servers`, `ssh_connect`, `ssh_disconnect`, `ssh_tunnel_list`, `ssh_tunnel_close`. Политика их не проверяет.
 
 Режимы:
@@ -264,7 +284,7 @@ toolchain required to run them.
 ## Tools
 
 - **SSH:** `ssh_list_servers`, `ssh_connect`, `ssh_exec`, `ssh_upload_file`, `ssh_download_file`,
-  `ssh_list_files`, `ssh_sync`, `ssh_disconnect`
+  `ssh_list_files`, `ssh_sync`, `ssh_disconnect`, `ssh_execute_group`
 - **Server administration:** `vps_system_stats`, `vps_logs`, `vps_process`,
   `vps_file_read`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`,
   `vps_health_check`
