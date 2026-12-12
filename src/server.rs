@@ -66,6 +66,7 @@ impl SshMcpServer {
             + Self::service_tool_router()
             + Self::extras_tool_router()
             + Self::health_tool_router()
+            + Self::sync_tool_router()
             + Self::tunnel_tool_router()
     }
 
@@ -364,6 +365,11 @@ tokio::task_local! {
     static LAST_EXIT: std::cell::Cell<Option<i32>>;
 }
 
+/// Record the exit code of a tool that runs a local process (`ssh_sync`).
+pub(crate) fn note_exit(code: i32) {
+    let _ = LAST_EXIT.try_with(|c| c.set(Some(code)));
+}
+
 /// Where a call goes and the settings that apply to it.
 struct Target {
     settings: Settings,
@@ -630,7 +636,7 @@ impl ServerHandler for SshMcpServer {
              the connection opens on first use, no ssh_connect needed. \
              ssh_connect is only for one-off hosts that are not configured; it returns an adhoc- ID. \
              Tools: ssh_exec (exit codes), \
-             ssh_upload_file/ssh_download_file/ssh_list_files (SFTP), \
+             ssh_upload_file/ssh_download_file/ssh_list_files (SFTP), ssh_sync (rsync), \
              vps_system_stats, vps_logs, vps_process, vps_file_read, vps_file_ops, vps_cron, vps_docker, \
              ubuntu_service_control, vps_health_check (one-call structured health battery). \
              ssh_disconnect closes a connection."

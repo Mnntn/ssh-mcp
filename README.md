@@ -14,7 +14,7 @@
 Что ещё планируем (план в issues репозитория):
 
 - строгая проверка host key по умолчанию (#19);
-- переносим из mcp-ssh-manager группы серверов, сессии с состоянием, Postgres и rsync.
+- переносим из mcp-ssh-manager группы серверов, сессии с состоянием и Postgres.
 
 Замер 11.12.2026 на macOS arm64: процесс-владелец с открытым соединением занимает 10,7 МБ RSS, прокси брокера 9,6 МБ. Node-версия mcp-ssh-manager 3.7.0 на той же работе заняла 93,2 МБ.
 
@@ -137,8 +137,8 @@ host_key = "accept-new"
 
 Классы вызовов:
 
-- **R** — чтение: `vps_system_stats`, `vps_logs`, `vps_file_read`, `ssh_download_file`, `ssh_list_files`, `vps_health_check`, а также действия чтения у `vps_process`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`.
-- **W** — запись, команду строит ssh-mcp: `ssh_upload_file` (проверяется как `sftp put '<путь>'`), `vps_process kill`, `vps_file_ops` кроме `find`, `vps_cron add|remove`, `vps_docker start|stop|restart|pull`, `ubuntu_service_control start|stop|restart|reload|enable|disable`, `ssh_tunnel_create` (раздел «Туннели»).
+- **R** — чтение: `vps_system_stats`, `vps_logs`, `vps_file_read`, `ssh_download_file`, `ssh_list_files`, `ssh_sync` с сервера или с `dryRun`, `vps_health_check`, а также действия чтения у `vps_process`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`.
+- **W** — запись, команду строит ssh-mcp: `ssh_upload_file` (проверяется как `sftp put '<путь>'`), `ssh_sync` на сервер, `vps_process kill`, `vps_file_ops` кроме `find`, `vps_cron add|remove`, `vps_docker start|stop|restart|pull`, `ubuntu_service_control start|stop|restart|reload|enable|disable`, `ssh_tunnel_create` (раздел «Туннели»).
 - **C** — команда агента: `ssh_exec`, `vps_docker exec`.
 - **L** — локальные: `ssh_list_servers`, `ssh_connect`, `ssh_disconnect`, `ssh_tunnel_list`, `ssh_tunnel_close`. Политика их не проверяет.
 
@@ -213,6 +213,25 @@ ssh_exec: kubectl rollout restart deploy/api -n app
 {"id":"4F1C2A9B07DE","ts":"2026-12-12T10:15:04.902Z","phase":"result","server":"prod-1","exit_code":0,"duration_ms":2571,"error":null}
 ```
 
+## Синхронизация (`ssh_sync`)
+
+`ssh_sync` запускает локальный `rsync` поверх системного `ssh`. rsync нужен на обеих сторонах.
+
+```json
+{"server": "prod-1", "source": "local:~/site/", "destination": "remote:/srv/site/", "delete": true, "dryRun": true, "exclude": ["*.log"]}
+```
+
+- Одна сторона — `local:`, другая — `remote:`. Локальный путь должен быть абсолютным или начинаться с `~/`: рабочий каталог владельца брокера агент не знает.
+- `/` в конце источника копирует содержимое каталога, как в rsync.
+- `delete` удаляет в приёмнике то, чего нет в источнике. При `pull` он удаляет локальные файлы. Сначала запустите с `dryRun`.
+- Системному `ssh` ssh-mcp передаёт `ssh_alias` сервера. Поэтому действует ваш блок `Host` из `~/.ssh/config`: ProxyJump, IdentitiesOnly и прочее. `-p`, `-l` и `-i` ssh-mcp добавляет, только если `port`, `user` или `identity_file` заданы в инвентаре. `host` из инвентаря он передаёт как `-o HostName=`.
+- Если у сервера есть `host`, но нет своего `ssh_alias`, ssh-mcp передаёт `ssh` адрес, порт, пользователя и ключи.
+- Host key проверяет системный `ssh` по вашим настройкам, `BatchMode=yes`.
+- Вход только по ключу или через ssh-agent. Пароль из `SSH_MCP_<ИМЯ>_PASSWORD` ssh-mcp в rsync не передаёт.
+- Разовые соединения `adhoc-…` не поддерживаются.
+- `push` без `dryRun` — это запись. В `readonly` и `restricted` он получает отказ, `allow_patterns` его не открывает. `pull` и `dryRun` — чтение.
+- `timeout` по умолчанию 300 000 мс.
+
 ### Ручная проверка подтверждения
 
 `scripts/elicit_driver.py` запускает собранный бинарник как владельца и как прокси и отвечает на вопросы сам. К серверам скрипт не подключается:
@@ -245,7 +264,7 @@ toolchain required to run them.
 ## Tools
 
 - **SSH:** `ssh_list_servers`, `ssh_connect`, `ssh_exec`, `ssh_upload_file`, `ssh_download_file`,
-  `ssh_list_files`, `ssh_disconnect`
+  `ssh_list_files`, `ssh_sync`, `ssh_disconnect`
 - **Server administration:** `vps_system_stats`, `vps_logs`, `vps_process`,
   `vps_file_read`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`,
   `vps_health_check`

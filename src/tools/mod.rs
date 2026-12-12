@@ -3,6 +3,7 @@ pub mod file_tools;
 pub mod health_tools;
 pub mod service_tools;
 pub mod ssh_tools;
+pub mod sync_tools;
 pub mod system_tools;
 pub mod tunnel_tools;
 
@@ -33,6 +34,7 @@ pub(crate) fn plan_call(name: &str, args: &Map<String, Value>) -> Result<Planned
     use health_tools::*;
     use service_tools::*;
     use ssh_tools::*;
+    use sync_tools::*;
     use system_tools::*;
     use tunnel_tools::*;
 
@@ -61,6 +63,7 @@ pub(crate) fn plan_call(name: &str, args: &Map<String, Value>) -> Result<Planned
         "ssh_upload_file" => remote!(SshUploadParams, ok(plan_upload)),
         "ssh_download_file" => remote!(SshDownloadParams, ok(plan_download)),
         "ssh_list_files" => remote!(SshListParams, ok(plan_list)),
+        "ssh_sync" => remote!(SshSyncParams, plan_sync),
         "vps_system_stats" => remote!(SystemStatsParams, ok(plan_system_stats)),
         "vps_logs" => remote!(LogsParams, plan_logs),
         "vps_process" => remote!(ProcessParams, plan_process),
