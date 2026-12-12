@@ -5,6 +5,7 @@ pub mod service_tools;
 pub mod ssh_tools;
 pub mod sync_tools;
 pub mod system_tools;
+pub mod tunnel_tools;
 
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -35,6 +36,7 @@ pub(crate) fn plan_call(name: &str, args: &Map<String, Value>) -> Result<Planned
     use ssh_tools::*;
     use sync_tools::*;
     use system_tools::*;
+    use tunnel_tools::*;
 
     let local = |what: &str| Planned {
         server: None,
@@ -71,6 +73,9 @@ pub(crate) fn plan_call(name: &str, args: &Map<String, Value>) -> Result<Planned
         "vps_docker" => remote!(DockerParams, plan_docker),
         "vps_health_check" => remote!(HealthCheckParams, plan_health),
         "ubuntu_service_control" => remote!(ServiceControlParams, plan_service_control),
+        "ssh_tunnel_create" => remote!(TunnelCreateParams, plan_tunnel_create),
+        "ssh_tunnel_list" => local("ssh_tunnel_list"),
+        "ssh_tunnel_close" => local("ssh_tunnel_close"),
         other => return Err(format!("unknown tool '{other}'")),
     })
 }

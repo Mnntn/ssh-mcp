@@ -20,6 +20,7 @@ use crate::state::{
     client_config, exec_command, host_key_policy, ConnectionPool, ExecError, SshConnection,
     VpsClientHandler,
 };
+use crate::tunnel::Tunnels;
 
 /// The broker role this process plays (see [`crate::broker`]).
 ///
@@ -52,6 +53,8 @@ pub struct SshMcpServer {
     pub role: ServerRole,
     /// Audit log writer, shared by every instance of the owner.
     pub audit: Arc<AuditLog>,
+    /// Open SSH tunnels of the owner.
+    pub(crate) tunnels: Tunnels,
     pub(crate) tool_router: ToolRouter<SshMcpServer>,
 }
 
@@ -64,6 +67,7 @@ impl SshMcpServer {
             + Self::extras_tool_router()
             + Self::health_tool_router()
             + Self::sync_tool_router()
+            + Self::tunnel_tool_router()
     }
 
     /// Build an Owner server with fresh local state.
@@ -79,6 +83,7 @@ impl SshMcpServer {
             ssh_config,
             role: ServerRole::Owner,
             audit: Arc::new(AuditLog::default()),
+            tunnels: Tunnels::default(),
             tool_router: Self::build_router(),
         }
     }
@@ -93,6 +98,7 @@ impl SshMcpServer {
             ssh_config: None,
             role: ServerRole::Proxy(peer, stdio),
             audit: Arc::new(AuditLog::default()),
+            tunnels: Tunnels::default(),
             tool_router: Self::build_router(),
         }
     }
@@ -182,8 +188,13 @@ impl SshMcpServer {
         Ok(resolved)
     }
 
-    /// Open and authenticate a connection to a named server.
-    async fn connect_server(&self, server: &Server) -> Result<SshConnection, String> {
+    /// Open and authenticate a connection to a named server. `forward_to` is
+    /// the local port of a remote tunnel that uses this connection.
+    pub(crate) async fn connect_server(
+        &self,
+        server: &Server,
+        forward_to: Option<u16>,
+    ) -> Result<SshConnection, String> {
         let ep = self.endpoint(server).await;
         let username = ep.user.clone().ok_or_else(|| {
             format!(
@@ -192,7 +203,7 @@ impl SshMcpServer {
             )
         })?;
         let (password, passphrase) = inventory::env_secrets(&server.name);
-        let mut session = open_session(&ep.host, ep.port).await?;
+        let mut session = open_session(&ep.host, ep.port, forward_to).await?;
         let used = ssh_config::authenticate(
             &mut session,
             Credentials {
@@ -231,7 +242,7 @@ impl SshMcpServer {
                 })?,
                 Resolved::Named(server) => self
                     .pool
-                    .get_or_connect(&server.name, || self.connect_server(server))
+                    .get_or_connect(&server.name, || self.connect_server(server, None))
                     .await
                     .map_err(internal_err)?,
             };
@@ -551,11 +562,14 @@ fn lost_message(key: &str, e: &str) -> String {
 pub(crate) async fn open_session(
     host: &str,
     port: u16,
+    forward_to: Option<u16>,
 ) -> Result<russh::client::Handle<VpsClientHandler>, String> {
     let handler = VpsClientHandler {
         host: host.to_string(),
         port,
         policy: host_key_policy(),
+        forward_to,
+        forwarded: Default::default(),
     };
     let addr = format!("{host}:{port}");
     russh::client::connect(client_config(), addr.as_str(), handler)

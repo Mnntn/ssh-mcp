@@ -1,0 +1,446 @@
+//! Tunnels end to end: the owner, an MCP client and an in-process SSH server
+//! with port forwarding, all on 127.0.0.1.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rmcp::model::CallToolRequestParams;
+use rmcp::service::RunningService;
+use rmcp::{RoleClient, RoleServer, ServiceExt};
+use russh::keys::ssh_key::private::Ed25519Keypair;
+use russh::keys::PrivateKey;
+use russh::server::{Auth, Msg, Session};
+use russh::{Channel, Disconnect};
+use serde_json::{json, Value};
+use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
+
+use crate::server::tests::owner;
+use crate::server::SshMcpServer;
+
+// ── SSH server with forwarding ───────────────────────────────────────────────
+
+#[derive(Clone, Default)]
+struct Sshd {
+    conns: Arc<AtomicUsize>,
+    handles: Arc<std::sync::Mutex<Vec<russh::server::Handle>>>,
+}
+
+impl Sshd {
+    async fn drop_all(&self) {
+        let handles: Vec<_> = self.handles.lock().unwrap().clone();
+        for h in handles {
+            h.disconnect(Disconnect::ByApplication, "forced".into(), String::new())
+                .await
+                .ok();
+        }
+    }
+}
+
+/// One connection. Its forwarded ports live as long as it does.
+#[derive(Default)]
+struct Conn {
+    forwards: JoinSet<()>,
+}
+
+impl russh::server::Handler for Conn {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, _user: &str, password: &str) -> Result<Auth, Self::Error> {
+        Ok(if password == "pw" {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _originator: &str,
+        _originator_port: u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let Ok(mut target) = TcpStream::connect((host, port as u16)).await else {
+            return Ok(false);
+        };
+        tokio::spawn(async move {
+            let _ = copy_bidirectional(&mut channel.into_stream(), &mut target).await;
+        });
+        Ok(true)
+    }
+
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let Ok(listener) = TcpListener::bind((address, *port as u16)).await else {
+            return Ok(false);
+        };
+        *port = u32::from(listener.local_addr()?.port());
+        let (handle, address, port) = (session.handle(), address.to_string(), *port);
+        self.forwards.spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let Ok(channel) = handle
+                    .channel_open_forwarded_tcpip(address.clone(), port, "127.0.0.1", 0)
+                    .await
+                else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = copy_bidirectional(&mut channel.into_stream(), &mut stream).await;
+                });
+            }
+        });
+        Ok(true)
+    }
+}
+
+async fn start_sshd() -> (u16, Sshd) {
+    let config = Arc::new(russh::server::Config {
+        keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[7u8; 32]))],
+        auth_rejection_time: Duration::from_millis(1),
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sshd = Sshd::default();
+    let state = sshd.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            state.conns.fetch_add(1, Ordering::SeqCst);
+            if let Ok(running) =
+                russh::server::run_stream(config.clone(), stream, Conn::default()).await
+            {
+                state.handles.lock().unwrap().push(running.handle());
+                tokio::spawn(running);
+            }
+        }
+    });
+    (port, sshd)
+}
+
+// ── TCP targets ──────────────────────────────────────────────────────────────
+
+async fn start_echo() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    port
+}
+
+async fn start_http() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
+                .await;
+        }
+    });
+    port
+}
+
+async fn roundtrip(port: u16) -> TcpStream {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    s.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut buf))
+        .await
+        .expect("no reply through the tunnel")
+        .unwrap();
+    assert_eq!(&buf, b"ping");
+    s
+}
+
+// ── MCP side ─────────────────────────────────────────────────────────────────
+
+struct Rig {
+    client: RunningService<RoleClient, ()>,
+    _server: RunningService<RoleServer, SshMcpServer>,
+    sshd: Sshd,
+    dir: std::path::PathBuf,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+/// An owner with one inventory server `name` in `mode`, and a client of it.
+async fn rig(name: &str, mode: &str) -> Rig {
+    let (port, sshd) = start_sshd().await;
+    let (mcp, dir) = owner(name, port);
+    let inv = dir.join("servers.toml");
+    let text = std::fs::read_to_string(&inv).unwrap();
+    std::fs::write(
+        &inv,
+        format!("{text}mode = \"{mode}\"\n[defaults]\nmode = \"unrestricted\"\naudit = false\n"),
+    )
+    .unwrap();
+    let (a, b) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(async move { mcp.serve(a).await.unwrap() });
+    let client = ().serve(b).await.unwrap();
+    Rig {
+        client,
+        _server: server.await.unwrap(),
+        sshd,
+        dir,
+    }
+}
+
+impl Rig {
+    async fn call(&self, tool: &'static str, args: Value) -> Result<String, String> {
+        let req =
+            CallToolRequestParams::new(tool).with_arguments(args.as_object().unwrap().clone());
+        match self.client.peer().call_tool(req).await {
+            Ok(r) => {
+                let text: String = r
+                    .content
+                    .iter()
+                    .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+                    .collect();
+                if r.is_error == Some(true) {
+                    Err(text)
+                } else {
+                    Ok(text)
+                }
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Create a tunnel; returns its description.
+    async fn create(&self, args: Value) -> Value {
+        serde_json::from_str(&self.call("ssh_tunnel_create", args).await.unwrap()).unwrap()
+    }
+
+    async fn list(&self) -> Vec<Value> {
+        let text = self.call("ssh_tunnel_list", json!({})).await.unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// Wait until the tunnel list is empty.
+    async fn wait_no_tunnels(&self) {
+        for _ in 0..100 {
+            if self.list().await.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("tunnel still listed: {:?}", self.list().await);
+    }
+}
+
+fn port_of(tunnel: &Value, key: &str) -> u16 {
+    let addr = tunnel[key].as_str().unwrap();
+    addr.rsplit_once(':').unwrap().1.parse().unwrap()
+}
+
+fn local(server: &str, target: u16) -> Value {
+    json!({"server": server, "type": "local", "localPort": 0,
+           "remoteHost": "127.0.0.1", "remotePort": target})
+}
+
+// ── tests ────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn local_tunnel_forwards_data() {
+    let rig = rig("tun-local", "unrestricted").await;
+    let echo = start_echo().await;
+
+    let t = rig.create(local("tun-local", echo)).await;
+    assert!(
+        t["listen"].as_str().unwrap().starts_with("127.0.0.1:"),
+        "{t}"
+    );
+    roundtrip(port_of(&t, "listen")).await;
+
+    let list = rig.list().await;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["tunnelId"], t["tunnelId"]);
+    assert_eq!(list[0]["server"], "tun-local");
+    assert_eq!(list[0]["type"], "local");
+}
+
+#[tokio::test]
+async fn http_request_goes_through_the_socks5_tunnel() {
+    let rig = rig("tun-socks", "unrestricted").await;
+    let http = start_http().await;
+    let t = rig
+        .create(json!({"server": "tun-socks", "type": "dynamic", "localPort": 0}))
+        .await;
+
+    // A domain name and an IPv4 address.
+    let mut by_name = vec![5, 1, 0, 3, 9];
+    by_name.extend(b"localhost");
+    for mut request in [by_name, vec![5, 1, 0, 1, 127, 0, 0, 1]] {
+        request.extend(http.to_be_bytes());
+        let mut s = TcpStream::connect(("127.0.0.1", port_of(&t, "listen")))
+            .await
+            .unwrap();
+        s.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0u8; 2];
+        s.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 0]);
+        s.write_all(&request).await.unwrap();
+        let mut reply = [0u8; 10];
+        s.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 0, "{reply:?}");
+        s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut body = String::new();
+        tokio::time::timeout(Duration::from_secs(5), s.read_to_string(&mut body))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(body.ends_with("hello"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn remote_tunnel_forwards_data_back_to_this_machine() {
+    let rig = rig("tun-remote", "unrestricted").await;
+    let echo = start_echo().await;
+    let t = rig
+        .create(json!({"server": "tun-remote", "type": "remote",
+                       "remotePort": 0, "localPort": echo}))
+        .await;
+    assert_eq!(t["target"], format!("127.0.0.1:{echo}"));
+    let remote = port_of(&t, "listen");
+    roundtrip(remote).await;
+
+    rig.call("ssh_tunnel_close", json!({"tunnelId": t["tunnelId"]}))
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", remote)).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the server still listens on the forwarded port");
+}
+
+#[tokio::test]
+async fn close_frees_the_port_and_cuts_open_connections() {
+    let rig = rig("tun-close", "unrestricted").await;
+    let echo = start_echo().await;
+    let t = rig.create(local("tun-close", echo)).await;
+    let port = port_of(&t, "listen");
+    let mut open = roundtrip(port).await;
+
+    let id = json!({"tunnelId": t["tunnelId"]});
+    rig.call("ssh_tunnel_close", id.clone()).await.unwrap();
+
+    TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("the port is free right after close");
+    let n = tokio::time::timeout(Duration::from_secs(5), open.read(&mut [0u8; 1]))
+        .await
+        .expect("the open connection is cut");
+    assert!(matches!(n, Ok(0) | Err(_)), "{n:?}");
+    assert!(rig.list().await.is_empty());
+    let e = rig.call("ssh_tunnel_close", id).await.unwrap_err();
+    assert!(e.contains("no tunnel"), "{e}");
+}
+
+#[tokio::test]
+async fn a_dropped_ssh_connection_closes_the_tunnel() {
+    let rig = rig("tun-drop", "unrestricted").await;
+    let t = rig.create(local("tun-drop", start_echo().await)).await;
+    let port = port_of(&t, "listen");
+    roundtrip(port).await;
+
+    rig.sshd.drop_all().await;
+    rig.wait_no_tunnels().await;
+    TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("the port is free");
+}
+
+#[tokio::test]
+async fn ssh_disconnect_closes_tunnels_of_a_one_off_connection() {
+    let rig = rig("tun-adhoc-inv", "unrestricted").await;
+    let (port, _other) = start_sshd().await;
+    let out = rig
+        .call(
+            "ssh_connect",
+            json!({"host": "127.0.0.1", "port": port, "username": "t", "password": "pw",
+                   "useAgent": false}),
+        )
+        .await
+        .unwrap();
+    let id = &out[out.find("Server: ").unwrap() + 8..];
+    let id = id.split_whitespace().next().unwrap().to_string();
+
+    let t = rig.create(local(&id, start_echo().await)).await;
+    roundtrip(port_of(&t, "listen")).await;
+
+    let e = rig
+        .call(
+            "ssh_tunnel_create",
+            json!({"server": id, "type": "remote", "remotePort": 0, "localPort": 1}),
+        )
+        .await
+        .unwrap_err();
+    assert!(e.contains("one-off"), "{e}");
+
+    rig.call("ssh_disconnect", json!({"server": id}))
+        .await
+        .unwrap();
+    rig.wait_no_tunnels().await;
+}
+
+#[tokio::test]
+async fn readonly_and_restricted_refuse_to_create_a_tunnel() {
+    for mode in ["readonly", "restricted"] {
+        let name = format!("tun-{mode}");
+        let rig = rig(&name, mode).await;
+        for args in [
+            local(&name, 22),
+            json!({"server": name, "type": "dynamic", "localPort": 0}),
+            json!({"server": name, "type": "remote", "remotePort": 0, "localPort": 22}),
+        ] {
+            let e = rig.call("ssh_tunnel_create", args).await.unwrap_err();
+            assert!(e.starts_with(&format!("policy: {name} ({mode}):")), "{e}");
+        }
+        assert_eq!(rig.sshd.conns.load(Ordering::SeqCst), 0);
+        assert!(rig.list().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn bad_arguments_are_refused_before_connecting() {
+    let rig = rig("tun-args", "unrestricted").await;
+    for args in [
+        json!({"server": "tun-args", "type": "local", "localPort": 0}),
+        json!({"server": "tun-args", "type": "local", "localPort": 0,
+               "remoteHost": "db; rm", "remotePort": 1}),
+        json!({"server": "tun-args", "type": "remote", "localPort": 0, "remotePort": 1}),
+    ] {
+        rig.call("ssh_tunnel_create", args).await.unwrap_err();
+    }
+    assert_eq!(rig.sshd.conns.load(Ordering::SeqCst), 0);
+}
