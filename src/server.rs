@@ -31,13 +31,15 @@ use crate::tunnel::Tunnels;
 /// **Proxy** forwards every `tools/call` to the owner over a named pipe so all
 /// MCP clients share one set of sessions / COM ports. Tool *schemas* are
 /// identical across processes, so `tools/list` always answers locally.
+/// A proxy whose owner is gone may take over as owner (issue #20); its calls
+/// then run locally through `guarded_call`.
 #[derive(Clone)]
 pub enum ServerRole {
     Owner,
-    /// Forwards to the owner. The cell receives this process's stdio peer, so
-    /// the owner's confirmation requests reach the human (ADR 3.3).
+    /// Forwards to the owner. The link's cell receives this process's stdio
+    /// peer, so the owner's confirmation requests reach the human (ADR 3.3).
     #[cfg(any(windows, unix))]
-    Proxy(rmcp::Peer<rmcp::RoleClient>, crate::broker::StdioPeer),
+    Proxy(Arc<crate::broker::ProxyLink>),
 }
 
 /// The MCP server struct. Must be Clone — every field is Arc-backed.
@@ -100,20 +102,14 @@ impl SshMcpServer {
         }
     }
 
-    /// Build a Proxy server that forwards tool calls to the broker owner over
-    /// the given client peer. Local state stays empty (unused).
+    /// Build a Proxy server that forwards tool calls to the broker owner
+    /// over `link`. Its local state is that of a fresh owner: it stays unused
+    /// unless this process takes over as owner.
     #[cfg(any(windows, unix))]
-    pub fn new_proxy(peer: rmcp::Peer<rmcp::RoleClient>, stdio: crate::broker::StdioPeer) -> Self {
+    pub fn new_proxy(link: Arc<crate::broker::ProxyLink>) -> Self {
         Self {
-            pool: ConnectionPool::new(),
-            inventory: Arc::new(InventoryStore::new(InventoryStore::default_path())),
-            ssh_config: None,
-            role: ServerRole::Proxy(peer, stdio),
-            audit: Arc::new(AuditLog::default()),
-            tunnels: Tunnels::default(),
-            known_hosts: known_hosts::Store::default_paths(),
-            sessions: Sessions::default(),
-            tool_router: Self::build_router(),
+            role: ServerRole::Proxy(link),
+            ..Self::new()
         }
     }
 }
@@ -870,12 +866,21 @@ impl ServerHandler for SshMcpServer {
         match &self.role {
             ServerRole::Owner => self.guarded_call(request, context).await,
             #[cfg(any(windows, unix))]
-            ServerRole::Proxy(peer, stdio) => {
+            ServerRole::Proxy(link) => {
                 // The stdio client is the one this call came from.
-                let _ = stdio.set(context.peer.clone());
-                peer.call_tool(request).await.map_err(|e| {
-                    ErrorData::internal_error(format!("broker proxy call failed: {e}"), None)
-                })
+                let _ = link.stdio.set(context.peer.clone());
+                // If this process wins a re-election, it serves the endpoint
+                // with an owner copy that shares its state.
+                let make_owner = || SshMcpServer {
+                    role: ServerRole::Owner,
+                    ..self.clone()
+                };
+                match link.forward(request, &make_owner).await {
+                    crate::broker::Forwarded::Done(result) => result,
+                    crate::broker::Forwarded::Local(request) => {
+                        self.guarded_call(request, context).await
+                    }
+                }
             }
         }
     }
@@ -1406,8 +1411,12 @@ allow_patterns = ['^ls(']
             ));
         }
         let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
-        let (peer, stdio) = crate::broker::handshake_client(stream).await.unwrap();
-        let proxy = SshMcpServer::new_proxy(peer, stdio);
+        let stdio = crate::broker::StdioPeer::default();
+        let peer = crate::broker::handshake_client(stream, stdio.clone())
+            .await
+            .unwrap();
+        let link = crate::broker::ProxyLink::new(sock, stdio, peer);
+        let proxy = SshMcpServer::new_proxy(Arc::new(link));
         let (a, b) = tokio::io::duplex(1 << 16);
         let server = tokio::spawn(async move { proxy.serve(a).await.unwrap() });
         let client = human.serve(b).await.unwrap();

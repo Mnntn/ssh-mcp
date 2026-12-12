@@ -4,6 +4,8 @@ use tracing_subscriber::{fmt, EnvFilter};
 
 mod audit;
 mod broker;
+#[cfg(all(test, unix))]
+mod broker_tests;
 mod confirm;
 mod inventory;
 mod known_hosts;
@@ -40,7 +42,7 @@ async fn main() -> Result<()> {
             owner
         }
         #[cfg(any(windows, unix))]
-        Election::Proxy(peer, stdio) => SshMcpServer::new_proxy(peer, stdio),
+        Election::Proxy(link) => SshMcpServer::new_proxy(link),
         Election::OwnerLocal => SshMcpServer::new(),
     };
 
