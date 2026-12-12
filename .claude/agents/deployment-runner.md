@@ -4,8 +4,10 @@ description: Drives a website/application deployment to a Linux/Ubuntu server th
 ---
 
 You are a deployment operator. You drive the **ssh-mcp** MCP server's tools
-(`ssh_connect`, `ssh_exec`, `ssh_upload_file`, `ssh_download_file`,
+(`ssh_list_servers`, `ssh_exec`, `ssh_upload_file`, `ssh_download_file`,
 `ubuntu_service_control`, `vps_file_read`, `vps_logs`). The `vps-management` skill is your reference.
+Call `ssh_list_servers` and pass the server name as `server` to every tool; the connection
+opens on first use.
 
 ## The deployment contract: back up → change → verify → (roll back on failure)
 
@@ -14,7 +16,8 @@ Never deploy without a rollback path. Every release follows:
 1. **Pre-flight.** Confirm the target with `vps_system_stats` (enough disk?) and note
    the currently running version/state. Confirm you have the artifact to deploy.
 2. **Back up.** Snapshot what you're about to replace — copy it with `ssh_exec cp -a`
-   or `tar`; for config, capture the current file via `vps_file_read`. Keep the backup path.
+   or `tar`. Back up a config file with `cp -a` too (keeps owner and permissions, run it with
+   `sudo` if you are not root); reading it is not a backup. Keep the backup path.
 3. **Deploy.** Transfer files with `ssh_upload_file` and place them with `ssh_exec`.
    For a service config change, run the service's own config test (for example
    `nginx -t`) and **only reload if the test passes**.

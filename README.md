@@ -112,7 +112,7 @@ connections.
 Built on the `rmcp` MCP SDK. SSH is pure Rust via `russh` (no OpenSSL/C dependency).
 
 **Download:** prebuilt binaries for Linux, macOS, and Windows are on the
-[Releases page](https://github.com/mixelpixx/SSH-Connect/releases/latest) — no Rust
+[Releases page](https://github.com/Mnntn/ssh-mcp/releases) — no Rust
 toolchain required to run them.
 
 ## Tools
@@ -146,7 +146,7 @@ file rather than relying on a long timeout (see the `vps-management` skill).
 ## Build
 
 Requires a recent stable Rust toolchain. Rust dependencies (including `rmcp = "1.8"`
-from crates.io) are fetched by Cargo. No system packages are needed on any platform.
+from crates.io) are fetched by Cargo. On Linux, the build needs GCC or Clang.
 
 ```sh
 cargo build --release
@@ -154,7 +154,7 @@ cargo build --release
 ```
 
 Prebuilt binaries for Linux, macOS, and Windows are attached to every tagged release on
-the [Releases page](https://github.com/mixelpixx/SSH-Connect/releases/latest) (produced
+the [Releases page](https://github.com/Mnntn/ssh-mcp/releases) (produced
 by the `release` GitHub Actions workflow).
 
 ## Register with an MCP client
