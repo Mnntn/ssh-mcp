@@ -4,6 +4,7 @@ pub mod group_tools;
 pub mod health_tools;
 pub mod host_key_tools;
 pub mod service_tools;
+pub mod session_tools;
 pub mod ssh_tools;
 pub mod sync_tools;
 pub mod system_tools;
@@ -36,6 +37,7 @@ pub(crate) fn plan_call(name: &str, args: &Map<String, Value>) -> Result<Planned
     use health_tools::*;
     use host_key_tools::*;
     use service_tools::*;
+    use session_tools::*;
     use ssh_tools::*;
     use sync_tools::*;
     use system_tools::*;
@@ -90,6 +92,16 @@ pub(crate) fn plan_call(name: &str, args: &Map<String, Value>) -> Result<Planned
         "ssh_tunnel_create" => remote!(TunnelCreateParams, plan_tunnel_create),
         "ssh_tunnel_list" => local("ssh_tunnel_list"),
         "ssh_tunnel_close" => local("ssh_tunnel_close"),
+        "ssh_session_start" => remote!(SessionStartParams, ok(plan_session_start)),
+        "ssh_session_send" => {
+            let p: SessionSendParams = parse(args)?;
+            Planned {
+                server: Some(session_server(&p.session_id)?.to_string()),
+                plan: plan_session_send(&p),
+            }
+        }
+        "ssh_session_list" => local("ssh_session_list"),
+        "ssh_session_close" => local("ssh_session_close"),
         other => return Err(format!("unknown tool '{other}'")),
     })
 }

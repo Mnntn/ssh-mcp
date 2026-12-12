@@ -9,6 +9,7 @@ mod inventory;
 mod known_hosts;
 mod policy;
 mod server;
+mod session;
 mod ssh_config;
 mod state;
 mod tools;

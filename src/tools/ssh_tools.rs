@@ -484,7 +484,8 @@ impl SshMcpServer {
         &self,
         Parameters(params): Parameters<SshDisconnectParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if self.pool.remove(&params.server).await {
+        let sessions = self.sessions.close_server(&params.server);
+        if self.pool.remove(&params.server).await || sessions > 0 {
             tracing::info!(server = %params.server, "SSH disconnected");
             Ok(CallToolResult::success(vec![Content::text(format!(
                 "Disconnected: {}",

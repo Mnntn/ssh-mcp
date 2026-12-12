@@ -149,6 +149,25 @@ host_key = "accept-new"
 - `ssh_tunnel_create` — класс W. `readonly` и `restricted` отказывают, `allow_patterns` этого не меняет. `deny_patterns` и `confirm = "writes"` действуют на строку вида `tunnel local 127.0.0.1:15432 -> db:5432`, `tunnel remote 127.0.0.1:9000 -> 127.0.0.1:3000` или `tunnel dynamic 127.0.0.1:1080`.
 - `ssh_tunnel_list` и `ssh_tunnel_close` — класс L.
 
+## Сессии
+
+Каждый вызов `ssh_exec` идёт в новом канале, поэтому `cd` и `export` теряются. Сессия — это один `bash` без PTY на соединении сервера. Она сохраняет каталог, переменные и функции между вызовами.
+
+| Инструмент | Параметры | Класс | Что делает |
+| --- | --- | --- | --- |
+| `ssh_session_start` | `server`, `cwd` (необязательно) | R | Открывает сессию, возвращает `sessionId` вида `<server>/<uuid>` |
+| `ssh_session_send` | `sessionId`, `command`, `timeout` (мс, по умолчанию 60 000) | C | Выполняет команду, возвращает `exit_code`, stdout и stderr |
+| `ssh_session_list` | — | L | Показывает сессии: `ready`, `busy` или `broken` |
+| `ssh_session_close` | `sessionId` | L | Закрывает сессию |
+
+- Политика проверяет каждую команду `ssh_session_send`, как в `ssh_exec`. Она видит только текст этой команды, а не состояние сессии. Функция или переменная из прошлого вызова может изменить смысл следующей команды.
+- Конец вывода ssh-mcp находит по маркеру с новым id. ssh-mcp пишет маркер в stdout (с кодом выхода) и в stderr. Потоки stdout и stderr он отдаёт раздельно.
+- Команда идёт через `eval`, её stdin — `/dev/null`. Незакрытая кавычка даёт ошибку этой команды и не ломает сессию.
+- Вывод фоновой задачи, который пришёл между командами, ssh-mcp отбрасывает.
+- Если сработал таймаут, сессия получает состояние `broken` и больше не принимает команды. Откройте новую. Команда на сервере может продолжать работу.
+- Если команда завершила shell (`exit`, `set -e`), сессия закрывается. Она закрывается и при обрыве SSH-соединения или после `ssh_disconnect`.
+- Сессии живут в процессе-владельце брокера. На один сервер — не больше 8 открытых, потому что `sshd` по умолчанию даёт 10 каналов на соединение.
+
 ## Политика
 
 Решения описаны в [ADR 0001](docs/adr/0001-inventory-policy-hostkeys.md), раздел 2. Проверку делает процесс-владелец брокера до обращения к серверу. Вызов через прокси брокера проверяется так же, как прямой.
@@ -157,10 +176,10 @@ host_key = "accept-new"
 
 Классы вызовов:
 
-- **R** — чтение: `vps_system_stats`, `vps_logs`, `vps_file_read`, `ssh_download_file`, `ssh_list_files`, `ssh_sync` с сервера или с `dryRun`, `vps_health_check`, а также действия чтения у `vps_process`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`.
+- **R** — чтение: `vps_system_stats`, `vps_logs`, `vps_file_read`, `ssh_download_file`, `ssh_list_files`, `ssh_sync` с сервера или с `dryRun`, `vps_health_check`, а также действия чтения у `vps_process`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`, `ssh_session_start` (`cwd` проверяется как `cd '<путь>'`).
 - **W** — запись, команду строит ssh-mcp: `ssh_upload_file` (проверяется как `sftp put '<путь>'`), `ssh_sync` на сервер, `vps_process kill`, `vps_file_ops` кроме `find`, `vps_cron add|remove`, `vps_docker start|stop|restart|pull`, `ubuntu_service_control start|stop|restart|reload|enable|disable`, `ssh_tunnel_create` (раздел «Туннели»).
-- **C** — команда агента: `ssh_exec`, `ssh_execute_group` (на каждом сервере), `vps_docker exec`.
-- **L** — локальные: `ssh_list_servers`, `ssh_connect`, `ssh_disconnect`, `ssh_tunnel_list`, `ssh_tunnel_close`, `ssh_host_key`. Политика их не проверяет, кроме `ssh_host_key accept|remove`: в `readonly` отказ, в `restricted` вопрос всегда, в `unrestricted` вопрос, если `confirm = "writes"`.
+- **C** — команда агента: `ssh_exec`, `ssh_execute_group` (на каждом сервере), `vps_docker exec`, `ssh_session_send`.
+- **L** — локальные: `ssh_list_servers`, `ssh_connect`, `ssh_disconnect`, `ssh_tunnel_list`, `ssh_tunnel_close`, `ssh_host_key`, `ssh_session_list`, `ssh_session_close`. Политика их не проверяет, кроме `ssh_host_key accept|remove`: в `readonly` отказ, в `restricted` вопрос всегда, в `unrestricted` вопрос, если `confirm = "writes"`.
 
 Режимы:
 
@@ -341,6 +360,7 @@ ssh-mcp проверяет ключ сервера до входа на серв
   `vps_file_read`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`,
   `vps_health_check`
 - **Tunnels:** `ssh_tunnel_create`, `ssh_tunnel_list`, `ssh_tunnel_close`
+- **Sessions:** `ssh_session_start`, `ssh_session_send`, `ssh_session_list`, `ssh_session_close`
 
 Pass a server name (see `ssh_list_servers`) as `server` to any tool; the connection opens on
 first use. `ssh_connect` is only for one-off hosts that are not configured.
