@@ -150,7 +150,24 @@ impl SshMcpServer {
         } else {
             self.ssh_aliases()
         };
-        inventory::resolve(server, &state, &aliases, adhoc_live).map_err(invalid_err)
+        let resolved =
+            inventory::resolve(server, &state, &aliases, adhoc_live).map_err(invalid_err)?;
+        // A bare ~/.ssh/config alias must not reach an inventory server's
+        // address with [defaults] instead of that server's policy.
+        if let Resolved::Named(s) = &resolved {
+            if s.source == inventory::Source::SshConfig {
+                let ep = self.endpoint(s).await;
+                let owners = self.inventory_addresses(&state).await;
+                if let Some(owner) = inventory::address_owner((&ep.host, ep.port), &owners) {
+                    return Err(invalid_err(format!(
+                        "'{server}' points to {}:{}, the address of inventory server '{owner}'. \
+                         Call it as server=\"{owner}\", so its policy applies",
+                        ep.host, ep.port
+                    )));
+                }
+            }
+        }
+        Ok(resolved)
     }
 
     /// Open and authenticate a connection to a named server.
@@ -515,6 +532,11 @@ pub(crate) mod tests {
 
     /// An owner server whose inventory has `name` at the test server.
     pub(crate) fn owner(name: &str, port: u16) -> (SshMcpServer, PathBuf) {
+        owner_with_ssh_config(name, port, "")
+    }
+
+    /// [`owner`] with the given text as the OpenSSH client config.
+    fn owner_with_ssh_config(name: &str, port: u16, ssh_config: &str) -> (SshMcpServer, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "ssh-mcp-test-server-{}-{}",
             std::process::id(),
@@ -529,9 +551,9 @@ pub(crate) mod tests {
             ),
         )
         .unwrap();
-        // An empty ssh config keeps the user's ~/.ssh/config out of the test.
+        // Our own ssh config keeps the user's ~/.ssh/config out of the test.
         let cfg = dir.join("ssh_config");
-        std::fs::write(&cfg, "").unwrap();
+        std::fs::write(&cfg, ssh_config).unwrap();
         // Password auth comes first in the ladder, so no key file is read.
         std::env::set_var(
             format!("SSH_MCP_{}_PASSWORD", inventory::env_stem(name)),
@@ -606,6 +628,35 @@ pub(crate) mod tests {
             call.await.unwrap().unwrap();
         }
         assert_eq!(c.conns.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn bare_alias_to_an_inventory_address_is_refused() {
+        let (port, c) = start_server().await;
+        let (mcp, dir) = owner_with_ssh_config(
+            "itest-addr",
+            port,
+            &format!("Host other-name\n  HostName 127.0.0.1\n  Port {port}\n"),
+        );
+
+        let err = mcp.exec("other-name", "x", 5_000).await.unwrap_err();
+        assert!(
+            err.message.contains("server=\"itest-addr\""),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            c.conns.load(Ordering::SeqCst),
+            0,
+            "refused before connecting"
+        );
+
+        // ssh_list_servers does not show it as a separate row.
+        let list = mcp.ssh_list_servers().await.unwrap();
+        let text = format!("{:?}", list.content);
+        assert!(!text.contains("other-name"), "{text}");
+        assert!(text.contains("itest-addr"));
         std::fs::remove_dir_all(dir).ok();
     }
 }

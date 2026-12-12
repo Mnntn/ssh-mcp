@@ -219,6 +219,24 @@ pub struct Inventory {
     pub servers: BTreeMap<String, Result<Server, ServerError>>,
 }
 
+impl Inventory {
+    /// Inventory servers (valid or not) whose `ssh_alias` is `alias`, other
+    /// than a server named `alias` itself. Sorted by name.
+    pub fn alias_owners(&self, alias: &str) -> Vec<&str> {
+        self.servers
+            .iter()
+            .filter(|(name, entry)| {
+                name.as_str() != alias
+                    && match entry {
+                        Ok(s) => s.ssh_alias == alias,
+                        Err(e) => e.ssh_alias == alias,
+                    }
+            })
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+}
+
 /// What the owner currently knows about the inventory file.
 #[derive(Debug, Clone)]
 pub enum LoadState {
@@ -772,6 +790,30 @@ pub fn resolve(
             }
             None => {}
         }
+
+        // An ssh_alias of an inventory server reaches that server, with its
+        // policy, never the [defaults] of a bare alias.
+        let owners = inv.alias_owners(name);
+        match owners.as_slice() {
+            [] => {}
+            [owner] => {
+                return match &inv.servers[*owner] {
+                    Ok(server) => Ok(Resolved::Named(Box::new(server.clone()))),
+                    Err(e) => Err(format!(
+                        "'{name}' is the ssh_alias of server '{owner}', which has an invalid \
+                         inventory entry and is refused: {}",
+                        e.reason
+                    )),
+                };
+            }
+            many => {
+                return Err(format!(
+                    "'{name}' is the ssh_alias of several inventory servers ({}); call one of them \
+                     by name",
+                    many.join(", ")
+                ))
+            }
+        }
     }
 
     if aliases.iter().any(|a| a == name) {
@@ -1143,6 +1185,35 @@ allow_patterns = ['(']
         // 4. unknown: the error lists what exists.
         let e = resolve("nope", &state, &aliases, false).unwrap_err();
         assert!(e.contains("prod-1") && e.contains("dorm-ts"), "{e}");
+    }
+
+    #[test]
+    fn ssh_alias_of_one_server_resolves_to_that_server() {
+        let state = loaded("[servers.vault-1]\nssh_alias = \"vault\"\nmode = \"restricted\"\n");
+        let aliases = vec!["vault".to_string()];
+        let Resolved::Named(s) = resolve("vault", &state, &aliases, false).unwrap() else {
+            panic!()
+        };
+        assert_eq!(s.name, "vault-1");
+        assert_eq!(s.source, Source::Inventory);
+        assert_eq!(s.mode, Mode::Restricted);
+        // Also when the alias is not in ~/.ssh/config at all.
+        assert!(resolve("vault", &state, &[], false).is_ok());
+    }
+
+    #[test]
+    fn ssh_alias_of_several_servers_is_refused() {
+        let state =
+            loaded("[servers.a]\nssh_alias = \"shared\"\n[servers.b]\nssh_alias = \"shared\"\n");
+        let e = resolve("shared", &state, &["shared".into()], false).unwrap_err();
+        assert!(e.contains("a, b"), "{e}");
+    }
+
+    #[test]
+    fn ssh_alias_of_a_broken_server_is_refused() {
+        let state = loaded("[servers.v]\nssh_alias = \"vault\"\nmode = \"x\"\n");
+        let e = resolve("vault", &state, &["vault".into()], false).unwrap_err();
+        assert!(e.contains("'v'") && e.contains("invalid"), "{e}");
     }
 
     #[test]

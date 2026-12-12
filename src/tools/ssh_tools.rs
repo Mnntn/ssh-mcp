@@ -125,7 +125,7 @@ impl SshMcpServer {
     #[tool(
         description = "List the servers you can use by name: inventory servers (~/.config/ssh-mcp/servers.toml) and ~/.ssh/config aliases, plus open one-off connections. Shows name, source, address, user, description, groups, policy mode, confirm, host_key, patterns, whether connected, and config errors. No secrets."
     )]
-    async fn ssh_list_servers(&self) -> Result<CallToolResult, ErrorData> {
+    pub(crate) async fn ssh_list_servers(&self) -> Result<CallToolResult, ErrorData> {
         let state = self.inventory.current();
         let pool: HashMap<String, SlotStatus> = self.pool.snapshot().await.into_iter().collect();
         let status = |name: &str| match pool.get(name) {
@@ -167,12 +167,16 @@ impl SshMcpServer {
         }
 
         if let Some(defaults) = state.defaults() {
-            let in_inventory: Vec<String> = match &*state {
-                LoadState::Loaded(inv) => inv.servers.keys().cloned().collect(),
-                _ => Vec::new(),
-            };
             for alias in self.ssh_aliases() {
-                if !in_inventory.contains(&alias) {
+                // Inventory names and ssh_alias values of inventory servers
+                // resolve to the inventory entry, not to a separate row.
+                let taken = match &*state {
+                    LoadState::Loaded(inv) => {
+                        inv.servers.contains_key(&alias) || !inv.alias_owners(&alias).is_empty()
+                    }
+                    _ => false,
+                };
+                if !taken {
                     named.push(Server::from_alias(&alias, &defaults));
                 }
             }
@@ -191,8 +195,16 @@ impl SshMcpServer {
             resolved[i] = Some(d);
         }
 
+        // Bare aliases that point at an inventory server's address are
+        // refused by name resolution, so they are not listed either.
+        let owners = self.inventory_addresses(&state).await;
         for (server, d) in named.iter().zip(resolved) {
             let ep = Endpoint::of(server, d.unwrap_or_default());
+            if server.source == inventory::Source::SshConfig
+                && inventory::address_owner((&ep.host, ep.port), &owners).is_some()
+            {
+                continue;
+            }
             servers.push(json!({
                 "name": server.name,
                 "source": server.source.as_str(),
