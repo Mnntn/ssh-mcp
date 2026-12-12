@@ -10,21 +10,19 @@
 //!   - `svc|NAME=STATE`          → a systemd service state
 //!   - `cert|DOMAIN=DAYS`        → days until a cert expires
 //!   - `http|DOMAIN=CODE`        → HTTP status for a vhost
-//! (`|` is used as the inner separator so domain names containing dots are safe.)
+//!     (`|` is used as the inner separator so domain names containing dots are safe.)
 
 use rmcp::{
-    ErrorData,
     handler::server::wrapper::Parameters,
-    model::CallToolResult,
-    tool, tool_router,
+    model::{CallToolResult, Content},
+    tool, tool_router, ErrorData,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::server::SshConnectServer;
+use crate::server::SshMcpServer;
 use crate::state::{exec_command, SshConnection};
-use crate::tools::util::json_result;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -63,7 +61,9 @@ fn parse_lines(raw: &str) -> Map<String, Value> {
 
     for line in raw.lines() {
         let line = line.trim();
-        let Some((lhs, val)) = line.split_once('=') else { continue };
+        let Some((lhs, val)) = line.split_once('=') else {
+            continue;
+        };
         let val = val.trim();
         if let Some(name) = lhs.strip_prefix("svc|") {
             services.insert(name.to_string(), Value::String(val.to_string()));
@@ -104,19 +104,20 @@ fn num_or_str(v: &str) -> Value {
 }
 
 #[tool_router(router = health_tool_router, vis = "pub(crate)")]
-impl SshConnectServer {
-    #[tool(description = "Run the standard VPS health battery over an existing ssh_connect connection and return structured JSON across system, security, ssl_web, and maintenance. Pair with the vps-health-report skill to score and render an HTML report. Optional: domains[] (else derived from certbot), categories[] to limit scope.")]
+impl SshMcpServer {
+    #[tool(
+        description = "Run the standard VPS health battery over an existing ssh_connect connection and return structured JSON across system, security, ssl_web, and maintenance. Pair with the vps-health-report skill to score and render an HTML report. Optional: domains[] (else derived from certbot), categories[] to limit scope."
+    )]
     async fn vps_health_check(
         &self,
         Parameters(params): Parameters<HealthCheckParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let conn_arc = self
-            .pool
-            .get(&params.connection_id)
-            .await
-            .ok_or_else(|| invalid_err(format!("No active connection: '{}'", params.connection_id)))?;
+        let conn_arc = self.pool.get(&params.connection_id).await.ok_or_else(|| {
+            invalid_err(format!("No active connection: '{}'", params.connection_id))
+        })?;
 
-        let want = |c: &str| params.categories.is_empty() || params.categories.iter().any(|x| x == c);
+        let want =
+            |c: &str| params.categories.is_empty() || params.categories.iter().any(|x| x == c);
         let mut conn = conn_arc.lock().await;
         let mut report = Map::new();
 
@@ -144,11 +145,27 @@ done
             };
             sys.insert(
                 "failed_units_detail".into(),
-                Value::String(run(&mut conn, "systemctl --failed --no-legend --plain 2>/dev/null || true", 15_000).await.unwrap_or_default()),
+                Value::String(
+                    run(
+                        &mut conn,
+                        "systemctl --failed --no-legend --plain 2>/dev/null || true",
+                        15_000,
+                    )
+                    .await
+                    .unwrap_or_default(),
+                ),
             );
             sys.insert(
                 "top_processes".into(),
-                Value::String(run(&mut conn, "ps -eo pcpu,pmem,comm --sort=-pcpu 2>/dev/null | head -6", 15_000).await.unwrap_or_default()),
+                Value::String(
+                    run(
+                        &mut conn,
+                        "ps -eo pcpu,pmem,comm --sort=-pcpu 2>/dev/null | head -6",
+                        15_000,
+                    )
+                    .await
+                    .unwrap_or_default(),
+                ),
             );
             report.insert("system".into(), Value::Object(sys));
         }
@@ -209,7 +226,15 @@ echo "reboot_required=$(test -f /var/run/reboot-required && echo true || echo fa
             };
             maint.insert(
                 "reboot_pkgs".into(),
-                Value::String(run(&mut conn, "cat /var/run/reboot-required.pkgs 2>/dev/null | tr '\\n' ' '", 10_000).await.unwrap_or_default()),
+                Value::String(
+                    run(
+                        &mut conn,
+                        "cat /var/run/reboot-required.pkgs 2>/dev/null | tr '\\n' ' '",
+                        10_000,
+                    )
+                    .await
+                    .unwrap_or_default(),
+                ),
             );
             maint.insert(
                 "recent_errors".into(),
@@ -237,6 +262,13 @@ fn err_obj(msg: &str) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("_error".into(), Value::String(msg.to_string()));
     m
+}
+
+/// Wrap structured data into a successful MCP tool result, rendered as pretty
+/// JSON text so the model can read it directly.
+fn json_result(value: serde_json::Value) -> CallToolResult {
+    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+    CallToolResult::success(vec![Content::text(text)])
 }
 
 #[cfg(test)]

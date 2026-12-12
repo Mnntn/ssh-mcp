@@ -1,14 +1,14 @@
 //! OpenSSH client-config (`~/.ssh/config`) resolution and ssh-agent authentication.
 //!
 //! `russh` implements the SSH protocol and nothing around it: it does not read
-//! the user's client config, and it does not talk to ssh-agent. Both tool
-//! families therefore used to demand an explicit host, username and either a
+//! the user's client config, and it does not talk to ssh-agent. The
+//! tools therefore used to demand an explicit host, username and either a
 //! password or a key path — so a host that plain `ssh <alias>` reaches with no
 //! arguments at all could not be reached here without restating its whole
 //! configuration.
 //!
-//! This module supplies the two missing pieces and is shared by the server-ops
-//! path (`ssh_connect`) and the interactive-console path (`connect`):
+//! This module supplies the two missing pieces and is used by the
+//! `ssh_connect` tool:
 //!
 //! * [`lookup`] resolves a `Host` alias to HostName/User/Port/IdentityFile by
 //!   asking the local `ssh` for its own answer (`ssh -G`), rather than
@@ -22,9 +22,9 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use russh::client::{AuthResult, Handle, Handler};
-use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::{AgentClient, AgentStream};
-use russh::keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey, load_secret_key};
+use russh::keys::agent::AgentIdentity;
+use russh::keys::{load_secret_key, Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey};
 use std::sync::Arc;
 
 /// Connection defaults resolved for one `Host` alias.
@@ -90,11 +90,17 @@ async fn ssh_g(alias: &str, config: Option<&Path>) -> HostDefaults {
                 stderr = %String::from_utf8_lossy(&out.stderr).trim(),
                 "ssh -G failed; connecting with explicit arguments only"
             );
-            return HostDefaults { username: local_username(), ..Default::default() };
+            return HostDefaults {
+                username: local_username(),
+                ..Default::default()
+            };
         }
         Err(e) => {
             tracing::debug!(alias, error = %e, "no ssh binary; skipping client-config lookup");
-            return HostDefaults { username: local_username(), ..Default::default() };
+            return HostDefaults {
+                username: local_username(),
+                ..Default::default()
+            };
         }
     };
 
@@ -119,7 +125,10 @@ async fn ssh_g(alias: &str, config: Option<&Path>) -> HostDefaults {
 
 /// Expand a leading `~/`; russh opens these paths itself and does no globbing.
 fn expand_home(path: &str) -> PathBuf {
-    match path.strip_prefix("~/").and_then(|rest| Some((dirs::home_dir()?, rest))) {
+    match path
+        .strip_prefix("~/")
+        .and_then(|rest| Some((dirs::home_dir()?, rest)))
+    {
         Some((home, rest)) => home.join(rest),
         None => PathBuf::from(path),
     }
@@ -215,7 +224,10 @@ pub fn authenticate<'a, H: Handler>(
                  ssh-agent, or set IdentityFile for this host in ~/.ssh/config"
             )
         } else {
-            format!("authentication failed for user '{user}' ({})", tried.join("; "))
+            format!(
+                "authentication failed for user '{user}' ({})",
+                tried.join("; ")
+            )
         })
     })
 }
@@ -275,7 +287,7 @@ async fn agent_auth<H: Handler>(
                 certificate,
                 comment,
             } => (
-                PublicKey::try_from(certificate.public_key().clone()).ok(),
+                Some(PublicKey::from(certificate.public_key().clone())),
                 comment.clone(),
             ),
         };
@@ -292,9 +304,8 @@ async fn agent_auth<H: Handler>(
         // takes the signer's `auth_sign` future, whose lifetime is
         // higher-ranked, and rustc cannot otherwise prove the enclosing tool
         // handler future is `Send` (rust#102211).
-        let attempt: Pin<Box<dyn Future<Output = _> + Send>> = Box::pin(
-            handle.authenticate_publickey_with(user, public_key, hash_alg, &mut agent),
-        );
+        let attempt: Pin<Box<dyn Future<Output = _> + Send>> =
+            Box::pin(handle.authenticate_publickey_with(user, public_key, hash_alg, &mut agent));
         match attempt.await {
             Ok(AuthResult::Success) => return Ok(Some(comment)),
             Ok(_) => rejected += 1,
@@ -302,7 +313,10 @@ async fn agent_auth<H: Handler>(
         }
     }
 
-    Err(format!("{rejected} identit{} rejected", if rejected == 1 { "y" } else { "ies" }))
+    Err(format!(
+        "{rejected} identit{} rejected",
+        if rejected == 1 { "y" } else { "ies" }
+    ))
 }
 
 #[cfg(unix)]
@@ -355,7 +369,7 @@ mod tests {
     /// Write `body` to a uniquely named temp file and hand back its path.
     fn temp_config(body: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "ssh-connect-test-{}-{:?}.config",
+            "ssh-mcp-test-{}-{:?}.config",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -367,7 +381,10 @@ mod tests {
     /// The config tests drive the real `ssh` binary; a machine without one
     /// exercises only the fallback path (covered by its own test).
     fn ssh_missing() -> bool {
-        std::process::Command::new("ssh").arg("-V").output().is_err()
+        std::process::Command::new("ssh")
+            .arg("-V")
+            .output()
+            .is_err()
     }
 
     #[tokio::test]
@@ -391,7 +408,11 @@ mod tests {
         // ~ must be expanded: russh opens the path itself, and ssh -G prints
         // identity files unexpanded.
         let key = resolved.identity_files.first().unwrap();
-        assert!(key.is_absolute(), "identity file not expanded: {}", key.display());
+        assert!(
+            key.is_absolute(),
+            "identity file not expanded: {}",
+            key.display()
+        );
         assert!(key.ends_with(".ssh/id_deploy"));
     }
 
@@ -477,7 +498,7 @@ mod tests {
     async fn unusable_config_degrades_to_the_local_account() {
         // ssh exits 255 on a config it cannot read or parse; resolution must
         // still hand back something connectable.
-        let path = std::env::temp_dir().join("ssh-connect-definitely-absent.config");
+        let path = std::env::temp_dir().join("ssh-mcp-definitely-absent.config");
         let resolved = lookup_in("anything", &path).await;
 
         assert_eq!(resolved.hostname, None);

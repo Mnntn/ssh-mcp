@@ -1,12 +1,12 @@
 [package]
-name = "ssh-connect"
+name = "ssh-mcp"
 version = "0.1.0"
 edition = "2021"
-description = "SSH-Connect — unified SSH/Telnet/Serial console + VPS/Ubuntu management as an MCP server (Rust)"
+description = "ssh-mcp — SSH administration of Linux servers as an MCP server (Rust)"
 license = "MIT"
 
 [[bin]]
-name = "ssh-connect"
+name = "ssh-mcp"
 path = "src/main.rs"
 
 [dependencies]
@@ -22,10 +22,6 @@ rmcp = { version = "1.8", features = [
 russh = { version = "0.60", default-features = false, features = ["ring", "rsa", "flate2", "des"] }
 russh-sftp = "2.1"
 
-# Telnet/Serial transports for interactive console management
-serialport = "4"
-tokio-serial = "5"
-
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 
@@ -39,12 +35,6 @@ schemars = "1.0"
 # hosts.toml inventory parsing
 toml = "0.8"
 
-# Prompt / ANSI / pager matching for interactive sessions
-regex = "1"
-
-# Async trait objects for the Transport abstraction (dyn-compatible async fns)
-async-trait = "0.1"
-
 # Error handling
 anyhow = "1"
 thiserror = "2"
@@ -52,7 +42,7 @@ thiserror = "2"
 # Connection ID generation
 uuid = { version = "1", features = ["v4"] }
 
-# Locating the per-user known_hosts file (~/.ssh-connect/known_hosts)
+# Locating the per-user known_hosts file (~/.ssh-mcp/known_hosts)
 dirs = "5"
 
 # Logging

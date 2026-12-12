@@ -1,13 +1,12 @@
 use rmcp::{
-    ErrorData,
     handler::server::wrapper::Parameters,
     model::{CallToolResult, Content},
-    tool, tool_router,
+    tool, tool_router, ErrorData,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::server::SshConnectServer;
+use crate::server::SshMcpServer;
 use crate::state::exec_command;
 
 fn internal_err(msg: impl ToString) -> ErrorData {
@@ -18,32 +17,11 @@ fn invalid_err(msg: impl ToString) -> ErrorData {
     ErrorData::invalid_params(msg.to_string(), None)
 }
 
-fn default_port_6379() -> u16 {
-    6379
-}
-
 fn default_lines_50() -> u32 {
     50
 }
 
 // ── param structs ─────────────────────────────────────────────────────────────
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-struct RedisParams {
-    /// Active connection ID from ssh_connect
-    connection_id: String,
-    /// Action: ping | info | keyspace | flush-cache | get | del | dbsize
-    action: String,
-    /// Key name (required for get and del actions)
-    key: Option<String>,
-    /// Redis port (default: 6379)
-    #[serde(default = "default_port_6379")]
-    port: u16,
-    /// Prefix with sudo (default: false)
-    #[serde(default)]
-    sudo: bool,
-}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -72,54 +50,10 @@ struct DockerParams {
 // ── tool implementations ──────────────────────────────────────────────────────
 
 #[tool_router(router = extras_tool_router, vis = "pub(crate)")]
-impl SshConnectServer {
-    #[tool(description = "Redis cache management. action: ping | info | keyspace | flush-cache | get | del | dbsize. Use 'key' for get/del. phpBB3 can use Redis as cache backend.")]
-    async fn vps_redis(
-        &self,
-        Parameters(params): Parameters<RedisParams>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let conn_arc = self.pool.get(&params.connection_id).await.ok_or_else(|| {
-            invalid_err(format!("No active connection: '{}'", params.connection_id))
-        })?;
-
-        let sudo = if params.sudo { "sudo " } else { "" };
-        let port = params.port;
-
-        let redis_cmd = match params.action.as_str() {
-            "ping"        => "PING".to_string(),
-            "info"        => "INFO".to_string(),
-            "keyspace"    => "INFO keyspace".to_string(),
-            "flush-cache" => "FLUSHDB".to_string(),
-            "dbsize"      => "DBSIZE".to_string(),
-            "get" => {
-                let key = params.key.as_deref().ok_or_else(|| invalid_err("'key' required for get"))?;
-                format!("GET {}", shell_quote(key))
-            }
-            "del" => {
-                let key = params.key.as_deref().ok_or_else(|| invalid_err("'key' required for del"))?;
-                format!("DEL {}", shell_quote(key))
-            }
-            other => return Err(invalid_err(format!(
-                "Unknown action '{}'. Use: ping | info | keyspace | flush-cache | get | del | dbsize", other
-            ))),
-        };
-
-        let cmd = format!("{sudo}redis-cli -p {port} {redis_cmd}");
-
-        let mut conn = conn_arc.lock().await;
-        let (exit_code, stdout, stderr) = exec_command(&mut conn.handle, &cmd, 15_000)
-            .await
-            .map_err(|e| internal_err(e.to_string()))?;
-
-        Ok(CallToolResult::success(vec![Content::text(format!(
-            "exit_code: {}\n{}{}",
-            exit_code,
-            stdout,
-            if stderr.is_empty() { String::new() } else { format!("\n[stderr]\n{}", stderr) }
-        ))]))
-    }
-
-    #[tool(description = "Docker container management. action: ps | start | stop | restart | logs | exec | pull | inspect. Use 'container' for name/ID, 'command' for exec, 'image' for pull.")]
+impl SshMcpServer {
+    #[tool(
+        description = "Docker container management. action: ps | start | stop | restart | logs | exec | pull | inspect. Use 'container' for name/ID, 'command' for exec, 'image' for pull."
+    )]
     async fn vps_docker(
         &self,
         Parameters(params): Parameters<DockerParams>,
@@ -131,7 +65,9 @@ impl SshConnectServer {
         let sudo = if params.sudo { "sudo " } else { "" };
 
         let require_container = || {
-            params.container.as_deref()
+            params
+                .container
+                .as_deref()
                 .ok_or_else(|| invalid_err("'container' required for this action"))
         };
 
@@ -162,9 +98,11 @@ impl SshConnectServer {
             ))),
         };
 
-        let timeout_ms = params
-            .timeout_ms
-            .unwrap_or(if params.action == "pull" { 300_000 } else { 60_000 });
+        let timeout_ms = params.timeout_ms.unwrap_or(if params.action == "pull" {
+            300_000
+        } else {
+            60_000
+        });
 
         let mut conn = conn_arc.lock().await;
         let (exit_code, stdout, stderr) = exec_command(&mut conn.handle, &cmd, timeout_ms)
@@ -175,7 +113,11 @@ impl SshConnectServer {
             "exit_code: {}\n{}{}",
             exit_code,
             stdout,
-            if stderr.is_empty() { String::new() } else { format!("\n[stderr]\n{}", stderr) }
+            if stderr.is_empty() {
+                String::new()
+            } else {
+                format!("\n[stderr]\n{}", stderr)
+            }
         ))]))
     }
 }
