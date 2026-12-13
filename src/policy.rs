@@ -909,16 +909,28 @@ mod tests {
         assert!(check_cron_user("root; id").is_err());
     }
 
-    /// The README inventory example parses, and its prod deny patterns
-    /// stop the examples while ordinary work runs without a question.
+    fn first_inventory(markdown: &str) -> crate::inventory::Inventory {
+        let doc = markdown.replace("\r\n", "\n");
+        let (_, block) = doc.split_once("```toml\n").unwrap();
+        let (example, _) = block.split_once("```").unwrap();
+        crate::inventory::parse(example, std::path::Path::new("README")).unwrap()
+    }
+
+    #[test]
+    fn readme_quick_start() {
+        for doc in [
+            include_str!("../README.md"),
+            include_str!("../README.ru.md"),
+        ] {
+            let inv = first_inventory(doc);
+            let web = inv.servers["web"].as_ref().unwrap();
+            assert_eq!(web.mode, Mode::Readonly);
+        }
+    }
+
     #[test]
     fn readme_prod_example() {
-        // git may check README out with CRLF on Windows.
-        let readme = include_str!("../README.md").replace("\r\n", "\n");
-        let start = readme.find("```toml\n").unwrap() + 8;
-        let end = start + readme[start..].find("```").unwrap();
-        let inv =
-            crate::inventory::parse(&readme[start..end], std::path::Path::new("README")).unwrap();
+        let inv = first_inventory(include_str!("../docs/reference.ru.md"));
         let prod = inv.servers["prod-1"].as_ref().unwrap();
         assert_eq!(
             (prod.mode, prod.confirm),
