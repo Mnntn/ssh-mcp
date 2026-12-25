@@ -167,14 +167,18 @@ authentication 60.
   note in stderr. `-1` means that the server closed the channel without a code.
 - Of a stream over 200 KB only the first and last 100 KB come back, with a
   note between them. The `db_*` tools have no such limit.
-- On a timeout the command and its child processes get `SIGTERM`. The error
-  says "it was stopped" or, when some process is left after 3 seconds, "MAY
-  STILL BE RUNNING" with the process group. A process that detached itself
-  (`setsid`, a systemd service) goes on. The `ssh_exec` error includes the
+- On a timeout every process of the command gets `SIGTERM`. The error says "it
+  was stopped" only when none is left. Otherwise, after 3 seconds, it says "MAY
+  STILL BE RUNNING" with the session number for `ps -s`. A process that left
+  the session (`setsid`, a systemd service) goes on. On a server without
+  `/proc` (macOS, BSD) only the process group of the shell is checked. The `ssh_exec` error includes the
   output so far; the audit log does not.
-- To find the process, ssh-mcp puts `sh -c 'echo "ssh-mcp-<id> $PPID" >&2'; `
-  before each command and takes that line out of stderr. An account with a
-  forced `command=` sees it in `SSH_ORIGINAL_COMMAND`.
+- To find the processes, ssh-mcp puts one line before each command, which
+  prints the process ID of the shell, and takes its output out of stderr. So
+  the shell counts your first line as line 2. An account with a forced
+  `command=` sees the line in `SSH_ORIGINAL_COMMAND`.
+- Commands that do not stop keep their channels. When they get in the way,
+  ssh-mcp opens a new connection. For an `adhoc-` one, call `ssh_disconnect`.
 - A cancelled call also stops its command, and breaks its session. A client
   that only disconnects does not stop it.
 - Stdin is empty.
@@ -210,9 +214,10 @@ path that is absolute or starts with `~/`.
 - An existing file keeps its mode, owner and group, and a symlink stays a
   symlink. The file gets a new inode, so a hard link or a container that mounts
   this single file keeps the old content.
+  When the owner, group or ACL cannot be kept, the file is rewritten in place
+  instead, which is not atomic. If that fails, the error names a file on the
+  server with the whole new content.
 - The remote path of a write must not contain `..`.
-  When the login user does not own the file, it is rewritten in place instead,
-  which is not atomic.
 - The account needs a POSIX `sh`. Uploads to an SFTP-only account go straight
   into the target file.
 - The audit log gets the path and size, not the content.

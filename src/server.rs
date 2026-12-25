@@ -274,7 +274,9 @@ impl SshMcpServer {
         .await
         .map_err(|e| format!("{}: {e}", server.name))?;
         tracing::info!(server = %server.name, host = %ep.host, port = ep.port, auth = %used, "SSH connected");
-        Ok(SshConnection::new(session, ep.host, ep.port, username))
+        Ok(SshConnection::new(
+            session, ep.host, ep.port, username, true,
+        ))
     }
 
     /// Warn and audit what the host key check let through without a match:
@@ -925,10 +927,12 @@ impl std::ops::Deref for Sftp {
 /// Open an SFTP subsystem session on an existing connection.
 async fn open_sftp(conn: &Arc<SshConnection>) -> Result<Sftp, ExecError> {
     let (channel, slot) = conn.open_channel(CHANNEL_WAIT).await?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|e| ExecError::NotSent(format!("cannot start SFTP subsystem: {e}")))?;
+    if let Err(e) = channel.request_subsystem(true, "sftp").await {
+        let _ = channel.close().await;
+        return Err(ExecError::NotSent(format!(
+            "cannot start SFTP subsystem: {e}"
+        )));
+    }
     let session = SftpSession::new(channel.into_stream())
         .await
         .map_err(|e| ExecError::Failed(format!("SFTP session init failed: {e}")))?;
@@ -1153,8 +1157,15 @@ pub(crate) mod tests {
         use std::process::Stdio;
         let mut cmd = tokio::process::Command::new("bash");
         cmd.arg("-c").arg(command);
+        // A session of its own, as sshd gives each command.
         #[cfg(unix)]
-        cmd.process_group(0);
+        // SAFETY: a plain system call between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1526,6 +1537,73 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// Programs such as `timeout` leave the process group of the shell.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_reaches_other_process_groups_of_the_session() {
+        let (port, _) = start_shell_server().await;
+        let (mcp, dir) = owner("itest-group", port);
+        let file = dir.join("pid");
+        let cmd = format!(
+            "set -m; sleep 60 >/dev/null 2>&1 & echo $! >'{}'; set +m; wait",
+            file.display()
+        );
+        let e = mcp.exec("itest-group", &cmd, 700).await.unwrap_err();
+        assert!(e.message.contains("it was stopped"), "{e}");
+        let pid = std::fs::read_to_string(&file).unwrap();
+        assert!(!runs(pid.trim()));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Cancelled at any moment, a command or a new session leaves nothing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_early_cancel_leaves_no_process_and_no_channel() {
+        let (port, c) = start_shell_server().await;
+        let (mcp, dir) = owner("itest-early", port);
+        c.max_channels.store(10, Ordering::SeqCst);
+        mcp.exec("itest-early", "true", 5_000).await.unwrap();
+        for ms in [0, 1, 2, 4, 8, 15, 30] {
+            let file = dir.join(format!("p{ms}"));
+            let cmd = format!("echo $$ >'{}'; sleep 60; true", file.display());
+            let exec = start_exec(&mcp, "itest-early", cmd, 60_000);
+            let session = tokio::spawn({
+                let mcp = mcp.clone();
+                let p = serde_json::from_value(json!({"server": "itest-early"})).unwrap();
+                async move {
+                    mcp.ssh_session_start(rmcp::handler::server::wrapper::Parameters(p))
+                        .await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            exec.abort();
+            if session.is_finished() {
+                mcp.sessions.close_server("itest-early");
+            }
+            session.abort();
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        for file in std::fs::read_dir(&dir).unwrap().flatten() {
+            if file.file_name().to_string_lossy().starts_with('p') {
+                let pid = std::fs::read_to_string(file.path()).unwrap();
+                assert!(pid.is_empty() || !runs(pid.trim()), "{file:?}");
+            }
+        }
+        assert_eq!(
+            serde_json::to_value(mcp.sessions.list()).unwrap(),
+            json!([])
+        );
+        // Every place is free again on the same connection.
+        let calls: Vec<_> = (0..9)
+            .map(|_| start_exec(&mcp, "itest-early", "sleep 0.5".into(), 3_000))
+            .collect();
+        for call in calls {
+            call.await.unwrap().unwrap();
+        }
+        assert_eq!(c.conns.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// Commands that ignore SIGTERM keep their channels on the server.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
@@ -1550,6 +1628,22 @@ pub(crate) mod tests {
         assert_eq!(c.conns.load(Ordering::SeqCst), 2);
         // The command on the replaced connection goes on.
         assert_eq!(long.await.unwrap().unwrap().1, "ok");
+
+        // Stuck commands in all places but one: a stop still gets through.
+        c.max_channels.store(10, Ordering::SeqCst);
+        let calls: Vec<_> = (0..8)
+            .map(|_| {
+                let cmd = "trap '' TERM; sleep 25".to_string();
+                start_exec(&mcp, "itest-stuck", cmd, 300)
+            })
+            .collect();
+        for call in calls {
+            call.await.unwrap().unwrap_err();
+        }
+        for _ in 0..2 {
+            let e = mcp.exec("itest-stuck", "sleep 60", 500).await.unwrap_err();
+            assert!(e.message.contains("it was stopped"), "{e}");
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 

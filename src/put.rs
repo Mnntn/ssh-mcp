@@ -48,22 +48,21 @@ pub(crate) fn remote_path(path: &str) -> &str {
 /// The script. `size` is the number of bytes that must arrive.
 ///
 /// - A symlink stays; its target is replaced.
-/// - Nobody else can open the staged file before it has its final mode.
-/// - `cp -p` gives it the owner, group and mode of the old one.
-/// - When we could not give the new file its old owner or group, or may not
-///   create files in the directory, the old file is rewritten in place.
+/// - The staged file is private while it is written. Only then it gets the
+///   owner, group and mode of the old one.
+/// - When we could not give the new file its old owner or group, when the old
+///   one has an ACL, or when we may not create files in the directory, the old
+///   file is rewritten in place.
 fn script(p: &Put, size: usize, id: &str) -> String {
     // `=rw` stands for the default mode of a new file: chmod applies the umask.
-    let numeric = |m: &str| m.starts_with(|c: char| c.is_ascii_digit());
-    let new_mode = match p.mode {
-        None => "=rw".to_string(),
-        Some(m) if numeric(m) => m.to_string(),
-        Some(m) => format!("=rw,{m}"),
-    };
-    let mode = p
+    let numeric = p
         .mode
-        .map(|m| format!("  chmod {m} \"$t\"\n"))
-        .unwrap_or_default();
+        .filter(|m| m.starts_with(|c: char| c.is_ascii_digit()));
+    let (new_mode, old_mode) = match (numeric, p.mode) {
+        (Some(m), _) => (m.to_string(), m.to_string()),
+        (None, Some(m)) => (format!("=rw,{m}"), format!("$(mode \"$d\"),{m}")),
+        (None, None) => ("=rw".into(), "$(mode \"$d\")".into()),
+    };
     let backup = if p.backup {
         format!("  cp -p -- \"$d\" \"$d.bak-{id}\"\n  echo \"backup: $d.bak-{id}\"\n")
     } else {
@@ -86,6 +85,10 @@ if [ -e "$d" ]; then
 {not_owner}  fi
 fi
 t="$dir.ssh-mcp-{id}"
+# "rwxr-x---" of `ls` as an argument of `chmod`.
+mode() {{
+  ls -ldn -- "$1" | sed "s/^.\(...\)\(...\)\(...\).*/u=\1,g=\2,o=\3/; s/-//g; s/s/xs/g; s/S/s/g; s/t/x/; s/T//"
+}}
 ids() {{ ls -ldn -- "$1" | {{ read -r _ _ u g _; echo "$u:$g"; }}; }}
 trap 'rm -f -- "$t"' EXIT
 trap 'exit 143' HUP INT TERM
@@ -93,45 +96,48 @@ if [ -z "$place" ] && ! (umask 077; : > "$t") 2>/dev/null; then
   if [ -z "$old" ]; then echo "cannot create a file in $dir" >&2; exit 1; fi
   place=1
 fi
-if [ -z "$place" ] && [ -n "$old" ]; then
-  cp -p -- "$d" "$t"
-  if [ "$(ids "$d")" != "$(ids "$t")" ]; then rm -f -- "$t"; place=1; fi
-fi
-ro=
 if [ -n "$place" ]; then
-  if [ ! -w "$d" ]; then echo "no permission to write $d" >&2; exit 1; fi
+  if [ ! -w "$d" ] && [ ! -O "$d" ]; then echo "no permission to write $d" >&2; exit 1; fi
   t=$(mktemp)
-else
-  if [ -z "$old" ]; then chmod {new_mode} "$t"; else :
-{mode}  fi
-  if [ ! -w "$t" ]; then ro=1; chmod u+w "$t"; fi
 fi
 cat > "$t"
 got=$(wc -c < "$t")
 if [ "$got" -ne {size} ]; then echo "got $got of {size} bytes; nothing was changed" >&2; exit 1; fi
 if [ -n "$old" ]; then :
-{backup}fi
-if [ -n "$place" ]; then
-  {{ :
-{place_mode}  cat "$t"; }} > "$d"
-  echo "rewritten in place, to keep the owner and group of the file"
-else
-  if [ -n "$ro" ]; then chmod u-w "$t"; fi
+{backup}  case "$(ls -ldn -- "$d")" in ??????????+*) place=1 ;; esac
+  if [ -z "$place" ] && [ "$(ids "$d")" != "$(ids "$t")" ]; then
+    chown "$(ids "$d")" "$t" 2>/dev/null || place=1
+  fi
+fi
+if [ -z "$place" ]; then
+  if [ -n "$old" ]; then chmod "{old_mode}" "$t"; else chmod {new_mode} "$t"; fi
   mv -f -- "$t" "$d"
+  exit
+fi
+# The file is open before it gets its mode, so the mode may forbid writing.
+mode={place_mode}
+if [ ! -w "$d" ]; then chmod u+w "$d"; fi
+trap '' HUP INT TERM
+if {{ {{ [ -z "$mode" ] || chmod "$mode" "$d"; }} && cat "$t"; }} > "$d"; then
+  echo "rewritten in place, to keep its owner, group or ACL"
+else
+  trap - EXIT
+  echo "the rewrite of $d failed and left it incomplete; the whole new content is in $t" >&2
+  exit 1
 fi
 "#,
         path = shell_quote(remote_path(p.path)),
         // Only the owner may change the mode: refuse before anything is written.
-        // The file is open before `place_mode`, so the new mode may forbid writing.
         not_owner = if p.mode.is_some() {
             "    echo \"another user owns $d: cannot set permissions, nothing was changed\" >&2; exit 1\n"
         } else {
             ""
         },
-        place_mode = p
-            .mode
-            .map(|m| format!("  chmod {m} \"$d\"\n"))
-            .unwrap_or_default(),
+        // Without a new mode only a read-only file of ours needs one: its own.
+        place_mode = match p.mode {
+            Some(_) => format!("\"{old_mode}\""),
+            None => "; if [ ! -w \"$d\" ]; then mode=$(mode \"$d\"); fi".into(),
+        },
     );
     format!(
         "{}sh -c {}",
@@ -331,7 +337,8 @@ mod tests {
             mode: Some("400"),
             ..Put::default()
         };
-        let differ = patched(&p, 3, r#""$(ids "$d")" != "$(ids "$t")""#, "1 = 1");
+        let differ = r#"[ "$(ids "$d")" != "$(ids "$t")" ]"#;
+        let differ = patched(&p, 3, differ, "true").replace("chown ", "false ");
         let (ok, out) = run(differ, b"new");
         assert!(ok && out.contains("rewritten in place"), "{out}");
         assert_eq!(std::fs::read(&file).unwrap(), b"new");

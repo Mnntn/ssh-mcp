@@ -1,3 +1,4 @@
+use crate::inventory::Resolved;
 use crate::policy::{self, shell_quote, Class, Plan};
 use crate::server::SshMcpServer;
 use rmcp::{
@@ -158,7 +159,10 @@ impl SshMcpServer {
 
         // A change reads the table and writes it back: one at a time per
         // server, or parallel calls lose each other's lines.
-        let lock = cron_lock(&params.server);
+        let lock = cron_lock(&match self.resolve(&params.server).await? {
+            Resolved::Named(s) => s.name,
+            Resolved::Adhoc(id) => id,
+        });
         let _turn = lock.lock().await;
         let (exit_code, stdout, stderr) = self.exec(&params.server, &cmd, 15_000).await?;
 

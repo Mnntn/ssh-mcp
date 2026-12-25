@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::policy::{shell_quote, Class, Plan};
 use crate::server::{note_exit, SshMcpServer};
-use crate::session::{Output, SessionError};
+use crate::session::{Output, SessionError, Sessions};
 
 /// Limit of the first command of a new session (`cd`).
 const START_TIMEOUT_MS: u64 = 30_000;
@@ -105,18 +105,31 @@ pub(crate) fn session_server(id: &str) -> Result<&str, String> {
 
 // ── tools ────────────────────────────────────────────────────────────────────
 
+/// Closes a session that did not start, also when the call was cancelled:
+/// nobody would know its ID.
+struct Opening<'a>(Option<(&'a Sessions, &'a str)>);
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        if let Some((sessions, id)) = self.0 {
+            sessions.close(id);
+        }
+    }
+}
+
 #[tool_router(router = session_tool_router, vis = "pub(crate)")]
 impl SshMcpServer {
     #[tool(
         description = "Open a persistent bash session (no PTY) on a server: cd, export and shell variables survive between ssh_session_send calls. Returns sessionId."
     )]
-    async fn ssh_session_start(
+    pub(crate) async fn ssh_session_start(
         &self,
         Parameters(p): Parameters<SessionStartParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let env = self.env_prefix(&p.server).await?;
         let (server, shell) = self.shell(&p.server).await?;
         let id = self.sessions.open(&server, shell).map_err(invalid_err)?;
+        let mut opening = Opening(Some((&self.sessions, &id)));
         // A first command proves that bash runs and applies cwd.
         let first = match p.cwd {
             Some(_) => plan_session_start(&p).command,
@@ -136,9 +149,9 @@ impl SshMcpServer {
             Err(e) => Some(session_err(&id, e)),
         };
         if let Some(e) = failed {
-            self.sessions.close(&id);
             return Err(e);
         }
+        opening.0 = None;
         note_exit(0);
         Ok(text_result(
             json!({"sessionId": id, "server": server}).to_string(),

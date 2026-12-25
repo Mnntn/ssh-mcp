@@ -80,7 +80,7 @@ Run these the same way every time so results are predictable and safe.
 `ubuntu_service_control status` → `vps_logs` (the unit's journal) → fix the root cause → restart → verify `is-active`. Escalate to reboot only if a unit can't be recovered in place.
 
 ### Long-running operations (the reliable pattern)
-`ssh_exec`'s timeout **stops** the remote command and returns an error. If the error says `MAY STILL BE RUNNING`, check the process group before you start the command again. For multi-minute work (big upgrades, image pulls, DB restores), don't just raise the timeout — run it as a **background job**, which survives a dropped connection:
+`ssh_exec`'s timeout **stops** the remote command and returns an error. If the error says `MAY STILL BE RUNNING`, check its processes before you start the command again. For multi-minute work (big upgrades, image pulls, DB restores), don't just raise the timeout — run it as a **background job**, which survives a dropped connection:
 
 ```
 ssh_job_start: { server, command: "<long cmd>" }        # returns a jobId

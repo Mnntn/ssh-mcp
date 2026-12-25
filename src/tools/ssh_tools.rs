@@ -364,7 +364,7 @@ impl SshMcpServer {
         self.pool
             .insert(
                 conn_id.clone(),
-                SshConnection::new(session, host.clone(), port, username.clone()),
+                SshConnection::new(session, host.clone(), port, username.clone(), false),
             )
             .await;
 
