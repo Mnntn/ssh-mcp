@@ -136,8 +136,27 @@ before the next host or batch on error. Policy applies to each member separately
 
 For persistent working directories or variables, start a session, then pass
 the returned `sessionId` to `ssh_session_send` and `ssh_session_close`.
+A server can have five open sessions.
 Each command is checked. Bash runs without a PTY. Commands that consume stdin
 can swallow the completion marker. Open a new session after a timeout.
+
+### Command results
+
+Calls to one server run in parallel, each on its own channel of one
+connection. Commands, SFTP and sessions share 10 channels, the `MaxSessions`
+default of sshd. When all are busy, `ssh_exec` waits up to its `timeout`; the
+error then says that the command was not sent. Connecting may take 20 seconds,
+authentication 60.
+
+- A command ended by a signal has `exit_code` 128 + the signal number and a
+  note in stderr. `-1` means that the server closed the channel without a code.
+- Of a stream over 200 KB only the first and last 100 KB come back, with a
+  note between them. The `db_*` tools have no such limit.
+- On a timeout the command gets `SIGTERM`. The `ssh_exec` error includes the
+  output so far; the audit log does not.
+- A cancelled call also stops its command, and breaks its session. A client
+  that only disconnects does not stop it.
+- Stdin is empty.
 
 ## Tunnels and sync
 

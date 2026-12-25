@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use crate::inventory::LoadState;
 use crate::policy::{Class, Plan};
@@ -74,6 +75,7 @@ struct SshExecuteGroupParams {
 struct Job {
     server: SshMcpServer,
     peer: Peer<RoleServer>,
+    cancel: CancellationToken,
     call: GroupCall,
     plan: Plan,
     args: Map<String, Value>,
@@ -90,6 +92,7 @@ impl Job {
             plan: &self.plan,
             args: &self.args,
             peer: &self.peer,
+            cancel: &self.cancel,
             group: Some(&self.call),
         };
         let exec = self.server.exec(name, &self.plan.command, self.timeout);
@@ -208,6 +211,7 @@ impl SshMcpServer {
         let job = Arc::new(Job {
             server: self.clone(),
             peer: context.peer,
+            cancel: context.ct,
             call: GroupCall {
                 id: id.clone(),
                 asking: Mutex::new(()),
@@ -226,7 +230,8 @@ impl SshMcpServer {
         let mut results: Vec<Value> = Vec::new();
         let (mut succeeded, mut stopped) = (0, false);
         for (i, names) in members.chunks(step).enumerate() {
-            if stopped {
+            let cancelled = job.cancel.is_cancelled() && !job.peer.is_transport_closed();
+            if stopped || cancelled {
                 results.extend(
                     names
                         .iter()

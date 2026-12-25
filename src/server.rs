@@ -6,11 +6,13 @@ use rmcp::{
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
 use russh_sftp::client::SftpSession;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use crate::audit::AuditLog;
 use crate::confirm::{self, Outcome};
@@ -21,7 +23,8 @@ use crate::policy::{self, Decision, Plan, Settings};
 use crate::session::Sessions;
 use crate::ssh_config::{self, Credentials, HostDefaults};
 use crate::state::{
-    client_config, exec_command, ConnectionPool, ExecError, SshConnection, VpsClientHandler,
+    client_config, exec_command, ChannelSlot, ConnectionPool, ExecError, SshConnection,
+    VpsClientHandler, OUTPUT_LIMIT, PARTIAL_OUTPUT,
 };
 use crate::tunnel::Tunnels;
 
@@ -257,7 +260,7 @@ impl SshMcpServer {
         )
         .await?;
         self.note_host_key(server, &check);
-        let used = ssh_config::authenticate(
+        let used = log_in(
             &mut session,
             Credentials {
                 username: username.clone(),
@@ -270,12 +273,7 @@ impl SshMcpServer {
         .await
         .map_err(|e| format!("{}: {e}", server.name))?;
         tracing::info!(server = %server.name, host = %ep.host, port = ep.port, auth = %used, "SSH connected");
-        Ok(SshConnection {
-            handle: session,
-            host: ep.host,
-            port: ep.port,
-            username,
-        })
+        Ok(SshConnection::new(session, ep.host, ep.port, username))
     }
 
     /// Warn and audit what the host key check let through without a match:
@@ -326,13 +324,10 @@ impl SshMcpServer {
         }
     }
 
-    /// A live connection for `target`, locked for one operation. Connects a
+    /// A live connection for `target`, shared with other calls. Connects a
     /// named server when it has no connection; replaces a connection that
     /// has closed (ADR 1.6).
-    async fn checked_connection(
-        &self,
-        target: &Resolved,
-    ) -> Result<(Arc<Mutex<SshConnection>>, OwnedMutexGuard<SshConnection>), ErrorData> {
+    async fn checked_connection(&self, target: &Resolved) -> Result<Arc<SshConnection>, ErrorData> {
         let key = target_key(target);
         for _ in 0..2 {
             let conn = match target {
@@ -347,11 +342,9 @@ impl SshMcpServer {
                     .await
                     .map_err(internal_err)?,
             };
-            let guard = conn.clone().lock_owned().await;
-            if !guard.handle.is_closed() {
-                return Ok((conn, guard));
+            if !conn.handle.is_closed() {
+                return Ok(conn);
             }
-            drop(guard);
             self.pool.evict(key, &conn).await;
             tracing::info!(server = %key, "connection was closed; dropped from the pool");
             if let Resolved::Adhoc(id) = target {
@@ -376,30 +369,32 @@ impl SshMcpServer {
         command: &str,
         timeout_ms: u64,
     ) -> Result<(i32, String, String), ErrorData> {
-        self.exec_input(server, command, None, timeout_ms).await
+        self.exec_input(server, command, None, timeout_ms, OUTPUT_LIMIT)
+            .await
     }
 
     /// [`Self::exec`] that writes `input` to the command's stdin, then EOF.
-    /// For secrets that must stay out of the command line.
+    /// For secrets that must stay out of the command line. Each output stream
+    /// is cut to `limit` bytes.
     pub(crate) async fn exec_input(
         &self,
         server: &str,
         command: &str,
         input: Option<&[u8]>,
         timeout_ms: u64,
+        limit: usize,
     ) -> Result<(i32, String, String), ErrorData> {
         let target = self.resolve(server).await?;
         let key = target_key(&target);
         let mut retried = false;
         loop {
-            let (conn, mut guard) = self.checked_connection(&target).await?;
-            match exec_command(&mut guard.handle, command, input, timeout_ms).await {
+            let conn = self.checked_connection(&target).await?;
+            match exec_command(&conn, command, input, timeout_ms, limit).await {
                 Ok(out) => {
                     let _ = LAST_EXIT.try_with(|c| c.set(Some(out.0)));
                     return Ok(out);
                 }
                 Err(ExecError::NotSent(e)) => {
-                    drop(guard);
                     self.pool.evict(key, &conn).await;
                     if retried || matches!(target, Resolved::Adhoc(_)) {
                         return Err(internal_err(format!("{key}: {e}")));
@@ -407,8 +402,8 @@ impl SshMcpServer {
                     tracing::warn!(server = %key, error = %e, "command not sent; reconnecting and retrying once");
                     retried = true;
                 }
+                Err(ExecError::Busy(e)) => return Err(internal_err(format!("{key}: {e}"))),
                 Err(ExecError::Lost(e)) => {
-                    drop(guard);
                     self.pool.evict(key, &conn).await;
                     return Err(internal_err(lost_message(key, &e)));
                 }
@@ -419,16 +414,15 @@ impl SshMcpServer {
 
     /// Open an SFTP session on `server`, with the same connect and retry
     /// rules as [`Self::exec`]. Opening the subsystem sends no command.
-    pub(crate) async fn sftp(&self, server: &str) -> Result<SftpSession, ErrorData> {
+    pub(crate) async fn sftp(&self, server: &str) -> Result<Sftp, ErrorData> {
         let target = self.resolve(server).await?;
         let key = target_key(&target);
         let mut retried = false;
         loop {
-            let (conn, mut guard) = self.checked_connection(&target).await?;
-            match open_sftp(&mut guard.handle).await {
+            let conn = self.checked_connection(&target).await?;
+            match open_sftp(&conn).await {
                 Ok(sftp) => return Ok(sftp),
                 Err(ExecError::NotSent(e)) => {
-                    drop(guard);
                     self.pool.evict(key, &conn).await;
                     if retried || matches!(target, Resolved::Adhoc(_)) {
                         return Err(internal_err(format!("{key}: {e}")));
@@ -447,16 +441,16 @@ impl SshMcpServer {
     pub(crate) async fn shell(
         &self,
         server: &str,
-    ) -> Result<(String, russh::Channel<russh::client::Msg>), ErrorData> {
+    ) -> Result<(String, russh::Channel<russh::client::Msg>, ChannelSlot), ErrorData> {
         let target = self.resolve(server).await?;
         let key = target_key(&target);
         let mut retried = false;
         loop {
-            let (conn, guard) = self.checked_connection(&target).await?;
-            match open_shell(&guard.handle).await {
-                Ok(channel) => return Ok((key.to_string(), channel)),
+            let conn = self.checked_connection(&target).await?;
+            match open_shell(&conn).await {
+                Ok((channel, slot)) => return Ok((key.to_string(), channel, slot)),
+                Err(ExecError::Busy(e)) => return Err(internal_err(format!("{key}: {e}"))),
                 Err(e) => {
-                    drop(guard);
                     self.pool.evict(key, &conn).await;
                     if retried || matches!(target, Resolved::Adhoc(_)) {
                         return Err(internal_err(format!("{key}: {e}")));
@@ -585,6 +579,7 @@ impl SshMcpServer {
         };
         let tool = request.name.to_string();
         let peer = context.peer.clone();
+        let cancel = context.ct.clone();
         let tcc = ToolCallContext::new(self, request, context);
         let call = PolicyCall {
             server: &server,
@@ -592,6 +587,7 @@ impl SshMcpServer {
             plan: &planned.plan,
             args: &args,
             peer: &peer,
+            cancel: &cancel,
             group: None,
         };
         match self.checked_run(call, self.tool_router.call(tcc)).await? {
@@ -616,6 +612,7 @@ impl SshMcpServer {
             plan,
             args,
             peer,
+            cancel,
             group,
         } = call;
         let resolved = self.resolve(server).await?;
@@ -691,7 +688,15 @@ impl SshMcpServer {
         let start = std::time::Instant::now();
         let (result, exit) = LAST_EXIT
             .scope(std::cell::Cell::new(None), async {
-                let r = run.await;
+                // Dropping `run` stops its command (see `state::Running`).
+                let r = tokio::select! {
+                    biased;
+                    _ = cancelled(cancel, peer) => Err(internal_err(
+                        "cancelled by the client; a command that was already running was told \
+                         to stop",
+                    )),
+                    r = run => r,
+                };
                 (r, LAST_EXIT.with(|c| c.get()))
             })
             .await;
@@ -700,7 +705,12 @@ impl SshMcpServer {
             let error = match &result {
                 Err(e) => Some(e.message.to_string()),
                 Ok(r) => r.audit_error(),
-            };
+            }
+            .map(|mut e| {
+                // Command output does not go to the log.
+                e.truncate(e.find(PARTIAL_OUTPUT).unwrap_or(e.len()));
+                e
+            });
             let mut record = json!({
                 "id": id,
                 "ts": crate::audit::now(),
@@ -730,8 +740,19 @@ pub(crate) struct PolicyCall<'a> {
     /// Tool arguments, for the audit log.
     pub args: &'a Map<String, Value>,
     pub peer: &'a Peer<RoleServer>,
+    /// The client's cancellation of this call.
+    pub cancel: &'a CancellationToken,
     /// The group this call is a part of.
     pub group: Option<&'a GroupCall>,
+}
+
+/// Wait until the client cancels the call. A client that disconnects also
+/// ends its token, but that is not a wish to stop: its command runs on.
+pub(crate) async fn cancelled(cancel: &CancellationToken, peer: &Peer<RoleServer>) {
+    cancel.cancelled().await;
+    if peer.is_transport_closed() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// What the calls of one `ssh_execute_group` share.
@@ -782,10 +803,11 @@ fn target_key(target: &Resolved) -> &str {
 }
 
 fn lost_message(key: &str, e: &str) -> String {
+    let (e, output) = e.split_at(e.find(PARTIAL_OUTPUT).unwrap_or(e.len()));
     format!(
         "{key}: {e}. The result is unknown: the command may or may not have run. \\
          It was not retried. Check the server state before running it again; \\
-         the next call opens a new connection."
+         the next call opens a new connection.{output}"
     )
 }
 
@@ -816,6 +838,24 @@ pub(crate) async fn open_session(
     }
 }
 
+/// Limit for all authentication attempts of one connection.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// [`ssh_config::authenticate`] with a time limit.
+pub(crate) async fn log_in(
+    session: &mut russh::client::Handle<VpsClientHandler>,
+    credentials: Credentials,
+) -> Result<ssh_config::AuthUsed, String> {
+    tokio::time::timeout(AUTH_TIMEOUT, ssh_config::authenticate(session, credentials))
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "SSH authentication did not finish in {} s",
+                AUTH_TIMEOUT.as_secs()
+            ))
+        })
+}
+
 /// TCP connect and key exchange only.
 pub(crate) async fn connect_raw(
     host: &str,
@@ -829,39 +869,61 @@ pub(crate) async fn connect_raw(
         forward_to,
         forwarded: Default::default(),
     };
-    russh::client::connect(config, (host, port), handler).await
+    tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        russh::client::connect(config, (host, port), handler),
+    )
+    .await
+    .unwrap_or(Err(russh::Error::ConnectionTimeout))
 }
+
+/// Limit for the TCP connect and the key exchange. The system's own limit is
+/// over a minute.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A channel running `bash`, which reads its commands from the channel.
 async fn open_shell(
-    handle: &russh::client::Handle<VpsClientHandler>,
-) -> Result<russh::Channel<russh::client::Msg>, String> {
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| format!("cannot open SSH channel: {e}"))?;
+    conn: &Arc<SshConnection>,
+) -> Result<(russh::Channel<russh::client::Msg>, ChannelSlot), ExecError> {
+    let (channel, slot) = conn.open_channel(CHANNEL_WAIT).await?;
     channel
         .exec(true, "bash")
         .await
-        .map_err(|e| format!("cannot start bash: {e}"))?;
-    Ok(channel)
+        .map_err(|e| ExecError::NotSent(format!("cannot start bash: {e}")))?;
+    Ok((channel, slot))
 }
 
-/// Open an SFTP subsystem session on an existing SSH handle.
-async fn open_sftp(
-    handle: &mut russh::client::Handle<VpsClientHandler>,
-) -> Result<SftpSession, ExecError> {
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| ExecError::NotSent(format!("cannot open SSH channel: {e}")))?;
+/// How long SFTP and new sessions wait for a free channel.
+const CHANNEL_WAIT: Duration = Duration::from_secs(60);
+
+/// An SFTP session with its place among the connection's channels.
+pub(crate) struct Sftp {
+    session: SftpSession,
+    _slot: ChannelSlot,
+}
+
+impl std::ops::Deref for Sftp {
+    type Target = SftpSession;
+
+    fn deref(&self) -> &SftpSession {
+        &self.session
+    }
+}
+
+/// Open an SFTP subsystem session on an existing connection.
+async fn open_sftp(conn: &Arc<SshConnection>) -> Result<Sftp, ExecError> {
+    let (channel, slot) = conn.open_channel(CHANNEL_WAIT).await?;
     channel
         .request_subsystem(true, "sftp")
         .await
         .map_err(|e| ExecError::NotSent(format!("cannot start SFTP subsystem: {e}")))?;
-    SftpSession::new(channel.into_stream())
+    let session = SftpSession::new(channel.into_stream())
         .await
-        .map_err(|e| ExecError::Failed(format!("SFTP session init failed: {e}")))
+        .map_err(|e| ExecError::Failed(format!("SFTP session init failed: {e}")))?;
+    Ok(Sftp {
+        session,
+        _slot: slot,
+    })
 }
 
 /// Wire the composed tool_router into the MCP ServerHandler.
@@ -889,7 +951,7 @@ impl ServerHandler for SshMcpServer {
                     role: ServerRole::Owner,
                     ..self.clone()
                 };
-                match link.forward(request, &make_owner).await {
+                match link.forward(request, &context, &make_owner).await {
                     crate::broker::Forwarded::Done(result) => result,
                     crate::broker::Forwarded::Local(request) => {
                         self.guarded_call(request, context).await
@@ -949,12 +1011,17 @@ pub(crate) mod tests {
         /// Run every exec request with the system `bash -c`, stdin from
         /// the channel, instead of echoing it (see [`start_shell_server`]).
         pub(crate) run: bool,
+        /// Session channels one connection may have open; 0: no limit.
+        pub(crate) max_channels: Arc<AtomicUsize>,
     }
 
     struct TestHandler {
         c: Counters,
         /// stdin of the system `bash` behind each shell-session channel.
         shells: std::collections::HashMap<ChannelId, tokio::process::ChildStdin>,
+        /// Process groups of the running commands.
+        pids: std::collections::HashMap<ChannelId, u32>,
+        open: usize,
     }
 
     impl russh::server::Handler for TestHandler {
@@ -977,7 +1044,26 @@ pub(crate) mod tests {
             _channel: Channel<Msg>,
             _session: &mut Session,
         ) -> Result<bool, Self::Error> {
+            let max = self.c.max_channels.load(Ordering::SeqCst);
+            if max > 0 && self.open >= max {
+                return Ok(false);
+            }
+            self.open += 1;
             Ok(true)
+        }
+
+        #[cfg(unix)]
+        async fn signal(
+            &mut self,
+            channel: ChannelId,
+            _signal: russh::Sig,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            if let Some(pid) = self.pids.get(&channel) {
+                // SAFETY: a plain system call.
+                unsafe { libc::kill(-(*pid as i32), libc::SIGTERM) };
+            }
+            Ok(())
         }
 
         /// Echoes the command back, except `drop`, which closes the whole
@@ -992,7 +1078,8 @@ pub(crate) mod tests {
             session.channel_success(channel)?;
             if data == b"bash" || self.c.run {
                 let command = (data != b"bash").then(|| String::from_utf8_lossy(data).to_string());
-                let stdin = spawn_bash(channel, session.handle(), command);
+                let (stdin, pid) = spawn_bash(channel, session.handle(), command);
+                self.pids.insert(channel, pid);
                 self.shells.insert(channel, stdin);
                 return Ok(());
             }
@@ -1036,6 +1123,7 @@ pub(crate) mod tests {
             _session: &mut Session,
         ) -> Result<(), Self::Error> {
             self.shells.remove(&channel);
+            self.open -= 1;
             Ok(())
         }
     }
@@ -1046,19 +1134,21 @@ pub(crate) mod tests {
         id: ChannelId,
         handle: russh::server::Handle,
         command: Option<String>,
-    ) -> tokio::process::ChildStdin {
+    ) -> (tokio::process::ChildStdin, u32) {
         use std::process::Stdio;
         let mut cmd = tokio::process::Command::new("bash");
         if let Some(c) = command {
             cmd.arg("-c").arg(c);
         }
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let stdin = child.stdin.take().unwrap();
+        let (stdin, pid) = (child.stdin.take().unwrap(), child.id().unwrap());
         let mut out = child.stdout.take().unwrap();
         let mut err = child.stderr.take().unwrap();
         tokio::spawn(async move {
@@ -1078,12 +1168,21 @@ pub(crate) mod tests {
                     },
                 }
             }
-            let code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(1);
-            let _ = handle.exit_status_request(id, code as u32).await;
+            match child.wait().await.ok().and_then(|s| s.code()) {
+                Some(code) => {
+                    let _ = handle.exit_status_request(id, code as u32).await;
+                }
+                None => {
+                    let sig = russh::Sig::KILL;
+                    let _ = handle
+                        .exit_signal_request(id, sig, false, String::new(), String::new())
+                        .await;
+                }
+            }
             let _ = handle.eof(id).await;
             let _ = handle.close(id).await;
         });
-        stdin
+        (stdin, pid)
     }
 
     /// Seed of the host key of [`start_server`].
@@ -1162,6 +1261,8 @@ pub(crate) mod tests {
                 let handler = TestHandler {
                     c: counters.clone(),
                     shells: Default::default(),
+                    pids: Default::default(),
+                    open: 0,
                 };
                 if let Ok(running) =
                     russh::server::run_stream(config.clone(), stream, handler).await
@@ -1277,6 +1378,89 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// Start `command` in the background.
+    #[cfg(unix)]
+    fn start_exec(
+        mcp: &SshMcpServer,
+        server: &'static str,
+        command: String,
+        timeout: u64,
+    ) -> tokio::task::JoinHandle<Result<(i32, String, String), ErrorData>> {
+        let mcp = mcp.clone();
+        tokio::spawn(async move { mcp.exec(server, &command, timeout).await })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_short_command_does_not_wait_for_a_long_one() {
+        let (port, c) = start_shell_server().await;
+        let (mcp, dir) = owner("itest-par", port);
+        mcp.exec("itest-par", "true", 5_000).await.unwrap();
+
+        let long = start_exec(&mcp, "itest-par", "sleep 2; echo long".into(), 10_000);
+        let doomed = start_exec(&mcp, "itest-par", "echo part; sleep 30".into(), 500);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let t = std::time::Instant::now();
+        let (_, out, _) = mcp.exec("itest-par", "echo short", 5_000).await.unwrap();
+        assert_eq!(out, "short");
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+
+        // A timeout ends its own command only and keeps its output.
+        let e = doomed.await.unwrap().unwrap_err();
+        assert!(e.message.contains("timed out after 500 ms"), "{e}");
+        assert!(e.message.contains("part"), "{e}");
+        assert_eq!(long.await.unwrap().unwrap().1, "long");
+        assert_eq!(c.conns.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn calls_wait_for_a_free_channel_on_the_same_connection() {
+        let (port, c) = start_shell_server().await;
+        let (mcp, dir) = owner("itest-slots", port);
+        // `0`: only our own limit. `3`: the server allows fewer than we do.
+        for max in [0, 3] {
+            c.max_channels.store(max, Ordering::SeqCst);
+            let calls: Vec<_> = (0..14)
+                .map(|i| start_exec(&mcp, "itest-slots", format!("sleep 0.3; echo {i}"), 20_000))
+                .collect();
+            for (i, call) in calls.into_iter().enumerate() {
+                assert_eq!(call.await.unwrap().unwrap().1, i.to_string());
+            }
+        }
+        c.max_channels.store(1, Ordering::SeqCst);
+        let long = start_exec(&mcp, "itest-slots", "sleep 1.5".into(), 5_000);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let runs = c.execs.load(Ordering::SeqCst);
+        let e = mcp.exec("itest-slots", "true", 500).await.unwrap_err();
+        assert!(e.message.contains("was not sent"), "{e}");
+        assert_eq!(c.execs.load(Ordering::SeqCst), runs);
+        long.await.unwrap().unwrap();
+        assert_eq!(c.conns.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_result_is_what_the_command_did() {
+        let (port, _) = start_shell_server().await;
+        let (mcp, dir) = owner("itest-result", port);
+        let run = |cmd: &'static str| mcp.exec("itest-result", cmd, 5_000);
+
+        let (code, _, err) = run("kill -9 $$").await.unwrap();
+        assert_eq!(code, 137);
+        assert!(err.contains("signal KILL"), "{err}");
+        // Nothing to read on stdin: EOF, not a hang.
+        let (code, out, _) = run("cat; echo done").await.unwrap();
+        assert_eq!((code, out.as_str()), (0, "done"));
+        let (_, out, _) = run("printf '  a: 1\\n  b: 2\\n'").await.unwrap();
+        assert_eq!(out, "  a: 1\n  b: 2");
+        let (_, out, _) = run("head -c 3000000 /dev/zero | tr '\\0' x").await.unwrap();
+        assert!(out.len() < OUTPUT_LIMIT + 500 && out.contains("of 3000000 bytes left out"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[tokio::test]
     async fn bare_alias_to_an_inventory_address_is_refused() {
         let (port, c) = start_server().await;
@@ -1385,7 +1569,7 @@ allow_patterns = ['^uptime$']
 deny_patterns = ['(?i)drop\s+database']
 
 [servers.un]
-groups = ["pair"]
+groups = ["pair", "ask-none"]
 mode = "unrestricted"
 confirm = "never"
 deny_patterns = ['^rm -rf /$']
@@ -1781,6 +1965,100 @@ allow_patterns = ['^ls(']
             assert!(decisions.contains(&("un", "allow")), "{decisions:?}");
             std::fs::remove_dir_all(&rig.dir).ok();
         }
+    }
+
+    /// The case of #44: a cancelled call stops its command; a client that
+    /// only goes away does not.
+    #[tokio::test]
+    async fn a_cancelled_call_stops_its_command() {
+        use rmcp::model::{CallToolRequest, CancelledNotificationParam, ClientRequest};
+        use rmcp::service::PeerRequestOptions;
+
+        for proxied in [false, true] {
+            let (port, counters) = super::tests::start_shell_server().await;
+            let mut rig = rig_with("c", SERVERS, port, counters, true);
+            let start = |c: &RunningService<RoleClient, Human>, tool: &'static str, args: Value| {
+                let peer = c.peer().clone();
+                let call = CallToolRequestParams::new(tool)
+                    .with_arguments(args.as_object().unwrap().clone());
+                async move {
+                    let request = ClientRequest::CallToolRequest(CallToolRequest::new(call));
+                    let handle = peer
+                        .send_request_with_option(request, PeerRequestOptions::no_options())
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    (peer, handle)
+                }
+            };
+            let c = if proxied {
+                via_proxy(&mut rig, human(None)).await
+            } else {
+                direct(&mut rig, human(None)).await
+            };
+            let id = call(&c, "ssh_session_start", json!({"server": "un"}))
+                .await
+                .unwrap();
+            let id: Value = serde_json::from_str(&id).unwrap();
+            let marks = ["exec", "group", "session", "gone"].map(|m| rig.dir.join(m));
+            let command = |i: usize| format!("echo out; sleep 1.5; touch '{}'", marks[i].display());
+            for (tool, args) in [
+                ("ssh_exec", exec("un", &command(0))),
+                (
+                    "ssh_execute_group",
+                    json!({"group": "ask-none", "command": command(1)}),
+                ),
+                (
+                    "ssh_session_send",
+                    json!({"sessionId": id["sessionId"], "command": command(2)}),
+                ),
+            ] {
+                let (peer, handle) = start(&c, tool, args).await;
+                peer.notify_cancelled(CancelledNotificationParam {
+                    request_id: handle.id.clone(),
+                    reason: None,
+                })
+                .await
+                .unwrap();
+            }
+            // Neighbours and the connection stay.
+            let text = call(&c, "ssh_exec", exec("un", "echo still"))
+                .await
+                .unwrap();
+            assert!(text.contains("still"), "{text}");
+            let _running = start(&c, "ssh_exec", exec("un", &command(3))).await;
+            c.cancel().await.unwrap();
+
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            let ran: Vec<bool> = marks.iter().map(|m| m.exists()).collect();
+            assert_eq!(ran, [false, false, false, true], "proxied: {proxied}");
+            assert_eq!(rig.counters.conns.load(Ordering::SeqCst), 1);
+            let cancelled = audit_lines(&rig)
+                .iter()
+                .filter(|l| {
+                    l["error"]
+                        .as_str()
+                        .is_some_and(|e| e.starts_with("cancelled by the client"))
+                })
+                .count();
+            assert_eq!(cancelled, 3);
+            std::fs::remove_dir_all(&rig.dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timeout_leaves_no_output_in_the_audit_log() {
+        let (port, counters) = super::tests::start_shell_server().await;
+        let mut rig = rig_with("o", SERVERS, port, counters, true);
+        let c = direct(&mut rig, human(None)).await;
+        let args = json!({"server": "un", "command": "echo $((40 + 2))x; sleep 9", "timeout": 400});
+        let e = call(&c, "ssh_exec", args).await.unwrap_err();
+        assert!(e.contains("42x"), "{e}");
+        let lines = audit_lines(&rig);
+        let error = lines.last().unwrap()["error"].as_str().unwrap();
+        assert!(error.contains("timed out after 400 ms"), "{error}");
+        assert!(!error.contains("42x"), "{error}");
+        std::fs::remove_dir_all(&rig.dir).ok();
     }
 
     #[tokio::test]

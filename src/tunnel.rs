@@ -1,8 +1,8 @@
 //! SSH tunnels (#22): local and remote port forwarding and a SOCKS5 proxy.
 //!
 //! Tunnels live in the broker owner. Each tunnel to a named server has its own
-//! SSH connection: a pooled connection is locked for the whole of every
-//! command, so a tunnel on it would stall. A one-off connection cannot be
+//! SSH connection, so its traffic does not slow commands down and it survives
+//! `ssh_disconnect`. A one-off connection cannot be
 //! opened again (its credentials are not kept), so its tunnels borrow it.
 //!
 //! Local ports listen on 127.0.0.1 only. A tunnel is one task: it owns the
@@ -35,18 +35,14 @@ pub(crate) enum Link {
     /// Opened for this tunnel.
     Own(Arc<SshConnection>),
     /// A one-off connection of the pool. Weak, so `ssh_disconnect` closes it.
-    OneOff(Weak<tokio::sync::Mutex<SshConnection>>),
+    OneOff(Weak<SshConnection>),
 }
 
 impl Link {
     fn alive(&self) -> bool {
         match self {
             Link::Own(c) => !c.handle.is_closed(),
-            Link::OneOff(weak) => match weak.upgrade() {
-                None => false,
-                // Locked by a running command, so it was alive a moment ago.
-                Some(c) => c.try_lock().map_or(true, |g| !g.handle.is_closed()),
-            },
+            Link::OneOff(weak) => weak.upgrade().is_some_and(|c| !c.handle.is_closed()),
         }
     }
 
@@ -60,7 +56,6 @@ impl Link {
                 }
                 Link::OneOff(weak) => {
                     let c = weak.upgrade().ok_or("the connection was closed")?;
-                    let c = c.lock().await;
                     c.handle
                         .channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0)
                         .await

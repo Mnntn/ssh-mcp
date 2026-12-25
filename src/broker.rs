@@ -306,6 +306,30 @@ impl ProxyLink {
         }
     }
 
+    /// The owner's answer, or `Cancelled` when the client cancels the call.
+    async fn await_owner(
+        &self,
+        handle: rmcp::service::RequestHandle<rmcp::RoleClient>,
+        peer: &rmcp::Peer<rmcp::RoleClient>,
+        context: &rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ServerResult, rmcp::service::ServiceError> {
+        let id = handle.id.clone();
+        let answer = handle.await_response();
+        tokio::pin!(answer);
+        tokio::select! {
+            r = &mut answer => return r,
+            _ = crate::server::cancelled(&context.ct, &context.peer) => {}
+        }
+        // This also ends `answer` with `Cancelled`.
+        let _ = peer
+            .notify_cancelled(rmcp::model::CancelledNotificationParam {
+                request_id: id,
+                reason: Some("cancelled by the client".into()),
+            })
+            .await;
+        answer.await
+    }
+
     async fn mark_lost(&self) {
         let mut state = self.state.lock().await;
         if matches!(*state, LinkState::Proxy(_)) {
@@ -314,9 +338,11 @@ impl ProxyLink {
     }
 
     /// Forward `request` to the owner, electing a new one when it is gone.
+    /// A cancellation by this process's client goes to the owner too.
     pub async fn forward(
         &self,
         request: rmcp::model::CallToolRequestParams,
+        context: &rmcp::service::RequestContext<rmcp::RoleServer>,
         make_owner: &MakeOwner<'_>,
     ) -> Forwarded {
         use rmcp::model::{CallToolRequest, ClientRequest, ServerResult};
@@ -334,7 +360,7 @@ impl ProxyLink {
             let outcome = match sent {
                 // Never entered the socket.
                 Err(_) => Err(()),
-                Ok(handle) => match handle.await_response().await {
+                Ok(handle) => match self.await_owner(handle, &peer, context).await {
                     Ok(ServerResult::CallToolResult(r)) => return Forwarded::Done(Ok(r)),
                     Ok(_) => {
                         return Forwarded::Done(Err(ErrorData::internal_error(

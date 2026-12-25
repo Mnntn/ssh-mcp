@@ -4,8 +4,10 @@ use std::{
     sync::Arc,
 };
 
-use russh::client::Handle;
-use tokio::sync::Mutex;
+use russh::client::{Handle, Msg};
+use russh::{Channel, ChannelMsg, Sig};
+use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::time::{timeout, timeout_at, Duration, Instant};
 
 use crate::known_hosts::HostCheck;
 
@@ -86,12 +88,102 @@ pub fn client_config(known: &[russh::keys::Algorithm]) -> Arc<russh::client::Con
 }
 
 /// A single live SSH session.
-#[allow(dead_code)]
 pub struct SshConnection {
     pub handle: Handle<VpsClientHandler>,
     pub host: String,
     pub port: u16,
     pub username: String,
+    /// One permit per open session channel.
+    slots: Arc<Semaphore>,
+}
+
+/// Session channels on one connection: commands, SFTP and shell sessions
+/// together. sshd allows 10 by default (`MaxSessions`). Port forwarding does
+/// not count.
+pub const MAX_CHANNELS: usize = 10;
+
+/// How long the server may take to answer a request for a channel. A dead
+/// connection is replaced after this time.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How often to ask again when the server refuses a channel.
+const REFUSED_RETRY: Duration = Duration::from_millis(200);
+
+/// A place among the [`MAX_CHANNELS`] of a connection. Keep it as long as the
+/// channel is open.
+pub type ChannelSlot = OwnedSemaphorePermit;
+
+impl SshConnection {
+    pub fn new(
+        handle: Handle<VpsClientHandler>,
+        host: String,
+        port: u16,
+        username: String,
+    ) -> Self {
+        Self {
+            handle,
+            host,
+            port,
+            username,
+            slots: Arc::new(Semaphore::new(MAX_CHANNELS)),
+        }
+    }
+
+    /// Open a session channel. Waits up to `wait` while all channels of the
+    /// connection are in use. No error here means that anything ran.
+    pub async fn open_channel(
+        self: &Arc<Self>,
+        wait: Duration,
+    ) -> Result<(Channel<Msg>, ChannelSlot), ExecError> {
+        let deadline = Instant::now() + wait;
+        let busy = |why: &str| {
+            ExecError::Busy(format!(
+                "{why} for {} ms; the command was not sent. Wait for the running commands or \
+                 close sessions (ssh_session_list)",
+                wait.as_millis()
+            ))
+        };
+        let slot = match timeout_at(deadline, self.slots.clone().acquire_owned()).await {
+            Ok(Ok(slot)) => slot,
+            _ => return Err(busy("all SSH channels to this server were in use")),
+        };
+        let mut refused = 0;
+        loop {
+            // In a task of its own: if this call is dropped while the server
+            // answers, the channel is closed instead of staying open.
+            let (tx, rx) = oneshot::channel();
+            let conn = self.clone();
+            tokio::spawn(async move {
+                if let Err(Ok(channel)) = tx.send(conn.handle.channel_open_session().await) {
+                    let _ = channel.close().await;
+                }
+            });
+            match timeout(OPEN_TIMEOUT, rx).await {
+                Ok(Ok(Ok(channel))) => return Ok((channel, slot)),
+                // The server has a lower limit than ours, or has not yet
+                // closed a finished channel. The connection itself is fine.
+                Ok(Ok(Err(russh::Error::ChannelOpenFailure(why)))) if !self.handle.is_closed() => {
+                    refused += 1;
+                    // With no other channel of ours open, waiting frees none.
+                    let alone = self.slots.available_permits() == MAX_CHANNELS - 1;
+                    if Instant::now() + REFUSED_RETRY >= deadline || (alone && refused > 10) {
+                        return Err(busy(&format!(
+                            "the server refused an SSH channel ({why:?})"
+                        )));
+                    }
+                    tokio::time::sleep(REFUSED_RETRY).await;
+                }
+                Ok(Ok(Err(e))) => {
+                    return Err(ExecError::NotSent(format!("cannot open SSH channel: {e}")))
+                }
+                Ok(Err(_)) | Err(_) => {
+                    return Err(ExecError::NotSent(
+                        "cannot open SSH channel: no answer from the server".into(),
+                    ))
+                }
+            }
+        }
+    }
 }
 
 /// Whether a pooled connection is still usable.
@@ -116,13 +208,13 @@ struct Slot<C> {
 }
 
 struct SlotState<C> {
-    conn: Option<Arc<Mutex<C>>>,
+    conn: Option<Arc<C>>,
     /// Error of the last failed attempt and that attempt's number.
     last_err: Option<(u64, String)>,
 }
 
 impl<C> Slot<C> {
-    fn new(conn: Option<Arc<Mutex<C>>>) -> Self {
+    fn new(conn: Option<Arc<C>>) -> Self {
         Self {
             gate: Mutex::new(SlotState {
                 conn,
@@ -144,9 +236,9 @@ pub enum SlotStatus {
 /// Thread-safe pool of SSH connections, keyed by canonical server name or by
 /// an `adhoc-…` ID.
 ///
-/// The outer mutex guards the map. Each key has a gate (see [`Slot`]) and
-/// each connection its own mutex held during an SSH operation, so calls to
-/// different servers never wait for each other.
+/// The mutex guards the map and each key has a gate (see [`Slot`]). Nothing
+/// is locked during an SSH operation: calls to one server run side by side,
+/// each on its own channel (see [`SshConnection::open_channel`]).
 pub struct ConnectionPool<C = SshConnection> {
     inner: Arc<Mutex<HashMap<String, Arc<Slot<C>>>>>,
 }
@@ -174,12 +266,12 @@ impl<C: Liveness + Send + 'static> ConnectionPool<C> {
 
     /// Store a connection under `id`, replacing any previous one.
     pub async fn insert(&self, id: String, conn: C) {
-        let slot = Arc::new(Slot::new(Some(Arc::new(Mutex::new(conn)))));
+        let slot = Arc::new(Slot::new(Some(Arc::new(conn))));
         self.inner.lock().await.insert(id, slot);
     }
 
     /// The stored connection, without connecting.
-    pub async fn get(&self, id: &str) -> Option<Arc<Mutex<C>>> {
+    pub async fn get(&self, id: &str) -> Option<Arc<C>> {
         let slot = self.inner.lock().await.get(id).cloned()?;
         let state = slot.gate.lock().await;
         state.conn.clone()
@@ -196,7 +288,7 @@ impl<C: Liveness + Send + 'static> ConnectionPool<C> {
 
     /// Drop `conn` from `id`, but only if it is still the stored connection:
     /// another caller may already have replaced it.
-    pub async fn evict(&self, id: &str, conn: &Arc<Mutex<C>>) {
+    pub async fn evict(&self, id: &str, conn: &Arc<C>) {
         let Some(slot) = self.inner.lock().await.get(id).cloned() else {
             return;
         };
@@ -209,11 +301,7 @@ impl<C: Liveness + Send + 'static> ConnectionPool<C> {
     /// The connection for `id`, connecting with `connect` when there is none.
     /// Only one connect per key runs at a time; callers that wait for it get
     /// its connection or its error instead of starting their own.
-    pub async fn get_or_connect<F, Fut>(
-        &self,
-        id: &str,
-        connect: F,
-    ) -> Result<Arc<Mutex<C>>, String>
+    pub async fn get_or_connect<F, Fut>(&self, id: &str, connect: F) -> Result<Arc<C>, String>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<C, String>>,
@@ -239,7 +327,7 @@ impl<C: Liveness + Send + 'static> ConnectionPool<C> {
         let n = slot.finished.fetch_add(1, Ordering::SeqCst) + 1;
         match result {
             Ok(c) => {
-                let conn = Arc::new(Mutex::new(c));
+                let conn = Arc::new(c);
                 state.conn = Some(conn.clone());
                 state.last_err = None;
                 Ok(conn)
@@ -267,11 +355,8 @@ impl<C: Liveness + Send + 'static> ConnectionPool<C> {
                 Err(_) => SlotStatus::Connecting,
                 Ok(state) => match &state.conn {
                     None => continue,
-                    Some(c) => match c.try_lock() {
-                        Ok(g) if g.is_closed() => SlotStatus::Closed,
-                        // Busy with an operation, so it was alive a moment ago.
-                        _ => SlotStatus::Connected,
-                    },
+                    Some(c) if c.is_closed() => SlotStatus::Closed,
+                    Some(_) => SlotStatus::Connected,
                 },
             };
             out.push((key, status));
@@ -287,6 +372,9 @@ pub enum ExecError {
     /// Failed before the command was sent (opening the channel). Nothing ran
     /// on the server, so one retry on a new connection is safe.
     NotSent(String),
+    /// No channel was free, or the server refused one. Nothing ran and the
+    /// connection works, so it stays in the pool.
+    Busy(String),
     /// The connection dropped after the command was sent. It may have run.
     Lost(String),
     /// Any other failure, such as a timeout.
@@ -296,7 +384,10 @@ pub enum ExecError {
 impl std::fmt::Display for ExecError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ExecError::NotSent(e) | ExecError::Lost(e) | ExecError::Failed(e) => f.write_str(e),
+            ExecError::NotSent(e)
+            | ExecError::Busy(e)
+            | ExecError::Lost(e)
+            | ExecError::Failed(e) => f.write_str(e),
         }
     }
 }
@@ -308,116 +399,281 @@ async fn closed_soon(handle: &Handle<VpsClientHandler>) -> bool {
         if handle.is_closed() {
             return true;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     handle.is_closed()
 }
 
-/// Execute a command on a live SSH handle and return (exit_code, stdout, stderr).
-/// Each call opens a fresh session channel, runs the command, and closes the channel.
+/// Bytes of each output stream that go back to the model.
+pub const OUTPUT_LIMIT: usize = 200_000;
+
+/// Separates an error from the output the command printed before it. The
+/// audit log drops everything from here on: it holds no command output.
+pub const PARTIAL_OUTPUT: &str = "\noutput before that:\n";
+
+/// One output stream: all of it up to `limit` bytes, else its first and last
+/// halves of `limit`. Bytes, because a UTF-8 character can be split between
+/// two packets.
+pub struct Collected {
+    limit: usize,
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    total: usize,
+}
+
+impl Collected {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            head: Vec::new(),
+            tail: Default::default(),
+            total: 0,
+        }
+    }
+
+    pub fn push(&mut self, data: &[u8]) {
+        self.total += data.len();
+        let half = self.limit / 2;
+        let (a, b) = data.split_at(data.len().min(half - self.head.len().min(half)));
+        self.head.extend_from_slice(a);
+        self.tail.extend(b);
+        let extra = self.tail.len().saturating_sub(self.limit - half);
+        self.tail.drain(..extra);
+    }
+
+    /// The text without trailing line breaks.
+    pub fn text(&self) -> String {
+        let tail: Vec<u8> = self.tail.iter().copied().collect();
+        let omitted = self.total - self.head.len() - tail.len();
+        let text = if omitted == 0 {
+            String::from_utf8_lossy(&[self.head.as_slice(), &tail].concat()).into_owned()
+        } else {
+            // Do not show the halves of a character that was cut.
+            let next = |b: &u8| b & 0xC0 == 0x80;
+            let head = match std::str::from_utf8(&self.head) {
+                Err(e) if e.error_len().is_none() => &self.head[..e.valid_up_to()],
+                _ => &self.head,
+            };
+            let skip = tail.iter().take(3).take_while(|b| next(b)).count();
+            format!(
+                "{}\n[ssh-mcp: {omitted} of {} bytes left out here; filter the output on the \
+                 server, or write it to a file and use ssh_download_file]\n{}",
+                String::from_utf8_lossy(head),
+                self.total,
+                String::from_utf8_lossy(&tail[skip..])
+            )
+        };
+        text.trim_end_matches(['\n', '\r']).to_string()
+    }
+}
+
+/// A started command. Dropping it before [`Running::finish`] stops the
+/// command: that is how a timeout and a cancelled call end it. Its slot is
+/// free only when the server has closed the channel.
+struct Running(Option<(Channel<Msg>, ChannelSlot)>);
+
+impl Running {
+    fn channel(&mut self) -> &mut Channel<Msg> {
+        &mut self.0.as_mut().expect("the command is running").0
+    }
+
+    fn finish(&mut self) {
+        self.0 = None;
+    }
+}
+
+/// Time for a stopped command to clean up before its channel is closed.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let Some((mut channel, slot)) = self.0.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            // Best effort: old OpenSSH versions ignore signals without a PTY.
+            let _ = channel.signal(Sig::TERM).await;
+            let _ = channel.eof().await;
+            let _ = timeout(STOP_GRACE, async {
+                while channel.wait().await.is_some() {}
+            })
+            .await;
+            let _ = channel.close().await;
+            drop(slot);
+        });
+    }
+}
+
+/// Exit code for a process ended by `signal`, as a shell reports it.
+fn signal_exit_code(signal: &Sig) -> i32 {
+    128 + match signal {
+        Sig::HUP => 1,
+        Sig::INT => 2,
+        Sig::QUIT => 3,
+        Sig::ILL => 4,
+        Sig::ABRT => 6,
+        Sig::FPE => 8,
+        Sig::KILL => 9,
+        Sig::USR1 => 10,
+        Sig::SEGV => 11,
+        Sig::PIPE => 13,
+        Sig::ALRM => 14,
+        Sig::TERM => 15,
+        Sig::Custom(_) => 0,
+    }
+}
+
+/// Run a command on its own channel; returns (exit_code, stdout, stderr).
 ///
-/// On timeout this **terminates the remote command** (best-effort `SIGTERM` then
-/// channel EOF/close) and returns an `Err` — it does NOT silently return an empty
-/// `Ok`. That distinction matters: a silent timeout previously let long commands
-/// (e.g. `certbot renew`, `apt upgrade`) keep running server-side and hold locks
-/// while the caller saw an empty success. Note that OpenSSH commonly ignores
-/// `signal` requests on a non-PTY exec channel, so termination is best-effort;
-/// for genuinely long operations prefer the run-detached-and-poll pattern
-/// (see the vps-management skill) over a large timeout.
+/// `timeout_ms` limits first the wait for a free channel, then the command.
+/// On a timeout the command gets `SIGTERM` (see [`Running`]) and the error
+/// carries the output so far. For long operations prefer running detached
+/// and polling a log file. `limit` is the size of each stream that is kept.
+///
+/// A command ended by a signal has the exit code 128 + the signal's number.
+/// Exit code -1: the server closed the channel without a status.
 ///
 /// Errors say whether the command was sent (see [`ExecError`]), so the caller
 /// knows whether a retry is safe.
 pub async fn exec_command(
-    handle: &mut Handle<VpsClientHandler>,
+    conn: &Arc<SshConnection>,
     command: &str,
     input: Option<&[u8]>,
     timeout_ms: u64,
+    limit: usize,
 ) -> Result<(i32, String, String), ExecError> {
-    let mut channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| ExecError::NotSent(format!("cannot open SSH channel: {e}")))?;
-    if let Err(e) = channel.exec(true, command).await {
-        return Err(if closed_soon(handle).await {
-            ExecError::Lost(format!("connection dropped while sending the command: {e}"))
+    let time = Duration::from_millis(timeout_ms);
+    let mut running = Running(Some(conn.open_channel(time).await?));
+    let deadline = Instant::now() + time;
+    let (mut stdout, mut stderr) = (Collected::new(limit), Collected::new(limit));
+    let mut status: Option<(i32, Option<Sig>)> = None;
+
+    let run = async {
+        let channel = running.channel();
+        if let Err(e) = channel.exec(true, command).await {
+            return Err(if closed_soon(&conn.handle).await {
+                ExecError::Lost(format!("connection dropped while sending the command: {e}"))
+            } else {
+                ExecError::Failed(format!("exec request failed: {e}"))
+            });
+        }
+        // Standard input, then EOF, so a command that reads it does not hang.
+        // The command was sent, so a failure here is never retried.
+        if let Some(input) = input {
+            if let Err(e) = channel.data(input).await {
+                return Err(ExecError::Failed(format!("cannot send stdin: {e}")));
+            }
+        }
+        let _ = channel.eof().await;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => stdout.push(&data),
+                ChannelMsg::ExtendedData { data, ext: 1 } => stderr.push(&data),
+                ChannelMsg::ExitStatus { exit_status } => {
+                    status = Some((exit_status as i32, None));
+                }
+                ChannelMsg::ExitSignal { signal_name, .. } => {
+                    status = Some((signal_exit_code(&signal_name), Some(signal_name)));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    let ended = timeout_at(deadline, run).await;
+
+    let partial = || {
+        let (out, err) = (stdout.text(), stderr.text());
+        if out.is_empty() && err.is_empty() {
+            String::new()
         } else {
-            ExecError::Failed(format!("exec request failed: {e}"))
-        });
-    }
-    // Standard input, then EOF. The command was sent, so a failure here is
-    // never retried.
-    if let Some(input) = input {
-        if let Err(e) = channel.data(input).await {
-            return Err(ExecError::Failed(format!("cannot send stdin: {e}")));
+            format!("{PARTIAL_OUTPUT}stdout:\n{out}\nstderr:\n{err}")
         }
-        let _ = channel.eof().await;
-    }
-
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    let mut exit_code = 0i32;
-    let mut got_status = false;
-    let mut timed_out = false;
-
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-
-    loop {
-        match tokio::time::timeout_at(deadline, channel.wait()).await {
-            Err(_elapsed) => {
-                timed_out = true;
-                break;
-            }
-            Ok(None) => break,
-            Ok(Some(russh::ChannelMsg::Data { ref data })) => {
-                stdout.push_str(&String::from_utf8_lossy(data));
-            }
-            Ok(Some(russh::ChannelMsg::ExtendedData { ref data, ext: 1 })) => {
-                stderr.push_str(&String::from_utf8_lossy(data));
-            }
-            Ok(Some(russh::ChannelMsg::ExitStatus { exit_status })) => {
-                exit_code = exit_status as i32;
-                got_status = true;
-            }
-            Ok(Some(russh::ChannelMsg::Eof)) => {}
-            Ok(Some(_)) => {}
-        }
-    }
-
-    if timed_out {
-        if handle.is_closed() {
+    };
+    match ended {
+        Err(_) if conn.handle.is_closed() => {
             return Err(ExecError::Lost(format!(
-                "connection dropped while the command was running (no result after {timeout_ms} ms)"
-            )));
+                "connection dropped while the command was running (no result after \
+                 {timeout_ms} ms){}",
+                partial()
+            )))
         }
-        // Best-effort terminate the remote command so it can't linger and hold
-        // locks, then tear the channel down.
-        let _ = channel.signal(russh::Sig::TERM).await;
-        let _ = channel.eof().await;
-        let _ = channel.close().await;
-        return Err(ExecError::Failed(format!(
-            "command timed out after {timeout_ms} ms (remote command signaled to terminate; \
-             for long-running operations run them detached and poll a log file)"
-        )));
+        Err(_) => {
+            return Err(ExecError::Failed(format!(
+                "command timed out after {timeout_ms} ms (remote command signaled to terminate; \
+                 for long-running operations run them detached and poll a log file){}",
+                partial()
+            )))
+        }
+        Ok(result) => result?,
     }
+    running.finish();
 
-    if !got_status && closed_soon(handle).await {
-        return Err(ExecError::Lost(
-            "connection dropped while the command was running".to_string(),
-        ));
-    }
-
-    Ok((
-        exit_code,
-        stdout.trim().to_string(),
-        stderr.trim().to_string(),
-    ))
+    let mut err = stderr.text();
+    let mut note = |text: String| {
+        if !err.is_empty() {
+            err.push('\n');
+        }
+        err.push_str(&text);
+    };
+    let code = match status {
+        Some((code, None)) => code,
+        Some((code, Some(signal))) => {
+            let name = match &signal {
+                Sig::Custom(name) => name.clone(),
+                known => format!("{known:?}"),
+            };
+            note(format!("[ssh-mcp: the command was ended by signal {name}]"));
+            code
+        }
+        None if closed_soon(&conn.handle).await => {
+            return Err(ExecError::Lost(format!(
+                "connection dropped while the command was running{}",
+                partial()
+            )))
+        }
+        None => {
+            note("[ssh-mcp: the server closed the channel without an exit code; the result is unknown]".into());
+            -1
+        }
+    };
+    Ok((code, stdout.text(), err))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-    use std::time::Duration;
+
+    #[test]
+    fn output_keeps_split_characters_and_indentation() {
+        let text = "  a: 1\nпривет\n\n";
+        for cut in 0..text.len() {
+            let mut c = Collected::new(1000);
+            c.push(&text.as_bytes()[..cut]);
+            c.push(&text.as_bytes()[cut..]);
+            assert_eq!(c.text(), "  a: 1\nпривет", "{cut}");
+        }
+    }
+
+    #[test]
+    fn long_output_keeps_its_start_and_end() {
+        let text = format!("start{}end", "ж".repeat(500));
+        for (limit, chunk) in [(100, 7), (101, 64), (102, 2000)] {
+            let mut c = Collected::new(limit);
+            text.as_bytes().chunks(chunk).for_each(|b| c.push(b));
+            let got = c.text();
+            assert!(got.starts_with("startж") && got.ends_with("жend"), "{got}");
+            assert!(got.contains(&format!("of {} bytes left out", text.len())));
+            assert!(!got.contains('\u{FFFD}'), "{got}");
+        }
+        let mut c = Collected::new(6);
+        c.push(b"abcdef");
+        assert_eq!(c.text(), "abcdef");
+    }
 
     struct Fake {
         closed: Arc<std::sync::atomic::AtomicBool>,

@@ -114,8 +114,11 @@ impl SshMcpServer {
         &self,
         Parameters(p): Parameters<SessionStartParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let (server, channel) = self.shell(&p.server).await?;
-        let id = self.sessions.open(&server, channel).map_err(invalid_err)?;
+        let (server, channel, slot) = self.shell(&p.server).await?;
+        let id = self
+            .sessions
+            .open(&server, channel, slot)
+            .map_err(invalid_err)?;
         // A first command proves that bash runs and applies cwd.
         let first = match p.cwd {
             Some(_) => plan_session_start(&p).command,
