@@ -245,6 +245,7 @@ impl SshMcpServer {
                 "host_key": server.host_key.as_str(),
                 "allow_patterns": server.allow_patterns,
                 "deny_patterns": server.deny_patterns,
+                "env": server.env.keys().collect::<Vec<_>>(),
                 "connected": status(&server.name),
                 "config_error": Value::Null,
             }));
@@ -381,8 +382,9 @@ impl SshMcpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let command = plan_exec(&params).command;
 
-        let (exit_code, stdout, stderr) =
-            self.exec(&params.server, &command, params.timeout).await?;
+        let (exit_code, stdout, stderr) = self
+            .exec_agent(&params.server, &command, params.timeout)
+            .await?;
 
         Ok(CallToolResult::success(vec![Content::text(format!(
             "exit_code: {}\nstdout:\n{}\nstderr:\n{}",

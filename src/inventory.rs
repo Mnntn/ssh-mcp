@@ -150,6 +150,8 @@ struct ServerTable {
     audit: Option<bool>,
     host_key: Option<HostKeyMode>,
     postgres: Option<Postgres>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 /// Where `psql` and `pg_dump` run (issue #25).
@@ -241,6 +243,8 @@ pub struct Server {
     pub host_key: HostKeyMode,
     /// `[servers.<name>.postgres]`, for the db_* tools.
     pub postgres: Option<Postgres>,
+    /// `[servers.<name>.env]`: variables for the agent's commands (#47).
+    pub env: BTreeMap<String, String>,
 }
 
 impl Server {
@@ -264,7 +268,27 @@ impl Server {
             audit: defaults.audit,
             host_key: defaults.host_key,
             postgres: None,
+            env: BTreeMap::new(),
         }
+    }
+
+    /// `export` statements for `env`, to put before an agent's command.
+    /// `$NAME` and `${NAME}` in a value are expanded on the server, so
+    /// `PATH = "$HOME/bin:$PATH"` works. Nothing else is.
+    pub fn env_prefix(&self) -> String {
+        let name = regex::Regex::new(r"^\$([A-Za-z_]|\{[A-Za-z_][A-Za-z0-9_]*\})").expect("static");
+        let mut out = String::new();
+        for (key, value) in &self.env {
+            out.push_str(&format!("export {key}=\""));
+            for (i, c) in value.char_indices() {
+                if matches!(c, '"' | '\\' | '`') || (c == '$' && !name.is_match(&value[i..])) {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            out.push_str("\"; ");
+        }
+        out
     }
 }
 
@@ -468,6 +492,28 @@ fn parse_server(
     if let Some(pg) = &t.postgres {
         pg.validate().map_err(fail)?;
     }
+    let name_ok = regex::Regex::new("^[A-Za-z_][A-Za-z0-9_]*$").expect("static");
+    for (key, value) in &t.env {
+        if !name_ok.is_match(key) {
+            return Err(fail(format!("env: invalid variable name {key:?}")));
+        }
+        // bash refuses to set these, and the command would run without them.
+        if [
+            "UID",
+            "EUID",
+            "PPID",
+            "BASHOPTS",
+            "SHELLOPTS",
+            "BASH_VERSINFO",
+        ]
+        .contains(&key.as_str())
+        {
+            return Err(fail(format!("env.{key}: the shell does not let it be set")));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(fail(format!("env.{key}: control character in the value")));
+        }
+    }
 
     Ok(Server {
         name: name.to_string(),
@@ -488,6 +534,7 @@ fn parse_server(
         // ADR 1.2: `host_key` defaults to `strict`, not to [defaults].
         host_key: t.host_key.unwrap_or(HostKeyMode::Strict),
         postgres: t.postgres,
+        env: t.env,
     })
 }
 
@@ -1159,6 +1206,22 @@ allow_patterns = ['(']
         assert_eq!(e.host.as_deref(), Some("10.0.0.5"));
         assert_eq!(e.port, Some(2222));
         assert_eq!(e.ssh_alias, "box");
+    }
+
+    #[test]
+    fn env_expands_variables_and_nothing_else() {
+        let text = "[servers.a]\nhost = \"h\"\n[servers.a.env]\n\
+                    B = '$HOME/x:${A} \"q\" `id` $(id) $5 \\'\nA = 'one'\n";
+        let inv = parse(text, &p()).unwrap();
+        let prefix = inv.servers["a"].as_ref().unwrap().env_prefix();
+        assert_eq!(
+            prefix,
+            r#"export A="one"; export B="$HOME/x:${A} \"q\" \`id\` \$(id) \$5 \\"; "#
+        );
+        for bad in ["'A B' = 'x'", "UID = '0'", "A = \"x\\ny\"", "A = 1"] {
+            let text = format!("[servers.a]\nhost = \"h\"\n[servers.a.env]\n{bad}\n");
+            assert!(parse(&text, &p()).unwrap().servers["a"].is_err(), "{bad}");
+        }
     }
 
     #[test]

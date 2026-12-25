@@ -11,6 +11,7 @@
   `vps_health_check`
 - **Tunnels:** `ssh_tunnel_create`, `ssh_tunnel_list`, `ssh_tunnel_close`
 - **Sessions:** `ssh_session_start`, `ssh_session_send`, `ssh_session_list`, `ssh_session_close`
+- **Background jobs:** `ssh_job_start`, `ssh_job_status`, `ssh_job_cancel`, `ssh_job_list`
 - **Postgres:** `db_list`, `db_query`, `db_dump` (see [Postgres](#postgres))
 
 For tools targeting a single host, pass its name as `server`; the connection opens on
@@ -86,6 +87,21 @@ Passwords and passphrases are forbidden in TOML. If needed, supply
 `SSH_MCP_WEB_PASSWORD` or `SSH_MCP_WEB_PASSPHRASE` to the owner. Uppercase
 the server name and replace punctuation with underscores.
 
+### Server environment
+
+Variables for the agent's commands on one server:
+
+```toml
+[servers.web.env]
+KUBECONFIG = "/etc/rancher/k3s/k3s.yaml"
+PATH = "$HOME/bin:$PATH"
+```
+
+They apply to `ssh_exec`, `ssh_execute_group`, sessions and background jobs.
+`$NAME` and `${NAME}` are expanded on the server, other shell syntax is not.
+The policy and the audit log see the command without them. Do not put secrets
+here. `ssh_list_servers` shows the names only.
+
 ### Policy and audit
 
 | Mode | Built-in read operations | Built-in writes | Shell commands |
@@ -157,6 +173,26 @@ authentication 60.
 - A cancelled call also stops its command, and breaks its session. A client
   that only disconnects does not stop it.
 - Stdin is empty.
+
+## Background jobs
+
+`ssh_job_start` runs a command apart from the SSH connection and returns a
+`jobId`. The job survives a dropped connection and the end of the chat.
+`ssh_job_status` with `waitSeconds` waits for its end; `ssh_job_cancel` stops
+it with its child processes; `ssh_job_list` shows the jobs of a server.
+
+- State is on the server in `~/.local/state/ssh-mcp/jobs`: the command, its
+  output (stdout and stderr together, without a size limit) and the exit code.
+  Starting a job removes jobs that ended over a week ago.
+- The policy checks the command like `ssh_exec`. Status, list and cancel are
+  allowed in every mode.
+- The server needs `setsid` (util-linux, BusyBox) or `perl`.
+- With `KillUserProcesses=yes` in `logind.conf`, systemd ends the jobs of a
+  user who logs out. Set it to `no`, or list the user in `KillExcludeUsers`.
+- `exited 0 (child processes still running)`: the command ended but left
+  processes in the background. `ssh_job_cancel` stops them. It works only under
+  the server name that started the job. A process that the command detached with
+  `setsid`, or handed to systemd, is no longer a part of the job.
 
 ## Files
 

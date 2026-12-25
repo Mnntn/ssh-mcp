@@ -83,6 +83,7 @@ impl SshMcpServer {
             + Self::group_tool_router()
             + Self::host_key_tool_router()
             + Self::session_tool_router()
+            + Self::job_tool_router()
             + Self::db_tool_router()
     }
 
@@ -371,6 +372,26 @@ impl SshMcpServer {
     ) -> Result<(i32, String, String), ErrorData> {
         self.exec_input(server, command, None, timeout_ms, OUTPUT_LIMIT)
             .await
+    }
+
+    /// The `export` statements of the server's `env` table (#47).
+    pub(crate) async fn env_prefix(&self, server: &str) -> Result<String, ErrorData> {
+        Ok(match self.resolve(server).await? {
+            Resolved::Named(s) => s.env_prefix(),
+            Resolved::Adhoc(_) => String::new(),
+        })
+    }
+
+    /// [`Self::exec`] for a command the agent wrote: with the server's `env`.
+    /// The policy and the audit log see `command` alone.
+    pub(crate) async fn exec_agent(
+        &self,
+        server: &str,
+        command: &str,
+        timeout_ms: u64,
+    ) -> Result<(i32, String, String), ErrorData> {
+        let command = format!("{}{command}", self.env_prefix(server).await?);
+        self.exec(server, &command, timeout_ms).await
     }
 
     /// [`Self::exec`] that writes `input` to the command's stdin, then EOF.
@@ -985,6 +1006,8 @@ impl ServerHandler for SshMcpServer {
              vps_system_stats, vps_logs, vps_process, vps_file_read, vps_file_ops, vps_cron, vps_docker, \
              ubuntu_service_control, vps_health_check (one-call structured health battery). \
              ssh_session_start/send/list/close keep a bash session with its cwd and variables. \
+             ssh_job_start/status/cancel/list run long commands in the background; they survive a \
+             dropped connection. \
              ssh_disconnect closes a connection. \
              Host keys are checked strictly against known_hosts: an unknown or changed key refuses \
              the connection; ssh_host_key shows, verifies and (with a checked fingerprint) accepts keys."
@@ -2051,10 +2074,35 @@ allow_patterns = ['^ls(']
     }
 
     #[tokio::test]
-    async fn a_timeout_leaves_no_output_in_the_audit_log() {
+    async fn the_audit_log_has_the_command_without_output_and_env() {
+        let servers = "\n[servers.un]\nmode = \"unrestricted\"\nconfirm = \"never\"\n\
+                       groups = [\"g\"]\nenv = { WHO = \"me\" }\n";
         let (port, counters) = super::tests::start_shell_server().await;
-        let mut rig = rig_with("o", SERVERS, port, counters, true);
+        let mut rig = rig_with("o", servers, port, counters, true);
         let c = direct(&mut rig, human(None)).await;
+        // The server's `env` reaches the command, but not the policy or the log.
+        let text = call(&c, "ssh_exec", exec("un", "echo hi $WHO"))
+            .await
+            .unwrap();
+        assert!(text.contains("hi me"), "{text}");
+        let out = group(&c, json!({"group": "g", "command": "echo $WHO"})).await;
+        assert_eq!(out["results"][0]["stdout"], "me");
+        let id = call(&c, "ssh_session_start", json!({"server": "un"}))
+            .await
+            .unwrap();
+        let id: Value = serde_json::from_str(&id).unwrap();
+        let send = json!({"sessionId": id["sessionId"], "command": "echo in $WHO"});
+        assert!(call(&c, "ssh_session_send", send)
+            .await
+            .unwrap()
+            .contains("in me"));
+        assert_eq!(audit_lines(&rig)[0]["command"], "echo hi $WHO");
+        let list = call(&c, "ssh_list_servers", json!({})).await.unwrap();
+        assert!(
+            list.contains("\"WHO\"") && !list.contains("\"me\""),
+            "{list}"
+        );
+
         let args = json!({"server": "un", "command": "echo $((40 + 2))x; sleep 9", "timeout": 400});
         let e = call(&c, "ssh_exec", args).await.unwrap_err();
         assert!(e.contains("42x"), "{e}");
