@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::inventory::{self, HostKeyMode, LoadState, Server, ADHOC_PREFIX};
 use crate::policy::{shell_quote, Class, Plan};
-use crate::server::{open_session, Endpoint, SshMcpServer};
+use crate::server::{log_in, open_session, Endpoint, SshMcpServer};
 use crate::ssh_config::{self, Credentials};
 use crate::state::{SlotStatus, SshConnection};
 
@@ -233,12 +233,9 @@ impl SshMcpServer {
                 continue;
             }
             let addr = match self.pool.get(id).await {
-                Some(c) => match c.try_lock() {
-                    Ok(g) => {
-                        json!({"address": format!("{}:{}", g.host, g.port), "user": g.username})
-                    }
-                    Err(_) => json!({}),
-                },
+                Some(c) => {
+                    json!({"address": format!("{}:{}", c.host, c.port), "user": c.username})
+                }
                 None => continue,
             };
             let mut entry = json!({
@@ -323,7 +320,7 @@ impl SshMcpServer {
             .await
             .map_err(internal_err)?;
 
-        let used = ssh_config::authenticate(
+        let used = log_in(
             &mut session,
             Credentials {
                 username: username.clone(),
@@ -343,12 +340,7 @@ impl SshMcpServer {
         self.pool
             .insert(
                 conn_id.clone(),
-                SshConnection {
-                    handle: session,
-                    host: host.clone(),
-                    port,
-                    username: username.clone(),
-                },
+                SshConnection::new(session, host.clone(), port, username.clone()),
             )
             .await;
 
@@ -358,7 +350,7 @@ impl SshMcpServer {
     }
 
     #[tool(
-        description = "Execute a shell command on the remote server. Returns exit code, stdout, and stderr. Use cwd to set the working directory."
+        description = "Execute a shell command on the remote server. Returns exit code, stdout, and stderr. Use cwd to set the working directory. Calls to one server run in parallel. Of a long output only the first and last 100 KB per stream come back. Stdin is empty."
     )]
     async fn ssh_exec(
         &self,

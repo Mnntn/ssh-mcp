@@ -26,6 +26,8 @@ russh-sftp = "2.1"
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
+# CancellationToken of an MCP request (rmcp uses the same crate)
+tokio-util = "0.7"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

@@ -515,7 +515,7 @@ impl SshMcpServer {
         let cmd = plan_db_list(&params, &t).map_err(invalid_err)?.command;
         let input = t.stdin();
         let (exit, stdout, stderr) = self
-            .exec_input(&params.server, &cmd, input.as_deref(), 30_000)
+            .exec_input(&params.server, &cmd, input.as_deref(), 30_000, usize::MAX)
             .await?;
         if let Some(err) = output(exit, stdout.clone(), stderr) {
             return Ok(err);
@@ -535,7 +535,13 @@ impl SshMcpServer {
         let limit = limit(&params).map_err(invalid_err)?;
         let input = t.stdin();
         let (exit, stdout, stderr) = self
-            .exec_input(&params.server, &cmd, input.as_deref(), QUERY_TIMEOUT_MS)
+            .exec_input(
+                &params.server,
+                &cmd,
+                input.as_deref(),
+                QUERY_TIMEOUT_MS,
+                usize::MAX,
+            )
             .await?;
         if let Some(err) = output(exit, stdout.clone(), stderr) {
             return Ok(err);
@@ -566,7 +572,7 @@ impl SshMcpServer {
         let input = t.stdin();
         let timeout = params.timeout_ms.unwrap_or(DUMP_TIMEOUT_MS);
         let (exit, stdout, stderr) = self
-            .exec_input(&params.server, &cmd, input.as_deref(), timeout)
+            .exec_input(&params.server, &cmd, input.as_deref(), timeout, usize::MAX)
             .await?;
         if let Some(err) = output(exit, stdout.clone(), stderr) {
             return Ok(err);

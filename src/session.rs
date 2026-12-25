@@ -20,10 +20,11 @@ use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::policy::shell_quote;
+use crate::state::{ChannelSlot, Collected, OUTPUT_LIMIT};
 
-/// sshd allows 10 channels per connection (`MaxSessions`); leave some for
-/// `ssh_exec` and SFTP.
-const MAX_PER_SERVER: usize = 8;
+/// Half of the connection's channels ([`crate::state::MAX_CHANNELS`]); the
+/// rest stays for `ssh_exec` and SFTP.
+const MAX_PER_SERVER: usize = crate::state::MAX_CHANNELS / 2;
 
 /// What one command produced.
 pub(crate) struct Output {
@@ -85,7 +86,12 @@ impl Sessions {
 
     /// Register a channel that already runs `bash`. The id is
     /// `<server>/<uuid>`, so the policy knows the server from the id alone.
-    pub(crate) fn open(&self, server: &str, channel: Channel<Msg>) -> Result<String, String> {
+    pub(crate) fn open(
+        &self,
+        server: &str,
+        channel: Channel<Msg>,
+        slot: ChannelSlot,
+    ) -> Result<String, String> {
         let id = format!("{server}/{}", uuid::Uuid::new_v4().simple());
         let (jobs, jobs_rx) = mpsc::channel(8);
         let (close, closed) = oneshot::channel();
@@ -93,6 +99,10 @@ impl Sessions {
             let mut map = self.map();
             let open = map.values().filter(|e| e.server == server && !e.broken);
             if open.count() >= MAX_PER_SERVER {
+                tokio::spawn(async move {
+                    let _ = channel.close().await;
+                    drop(slot);
+                });
                 return Err(format!(
                     "{server}: {MAX_PER_SERVER} sessions are already open; \
                      close one with ssh_session_close"
@@ -111,7 +121,11 @@ impl Sessions {
                 },
             );
         }
-        tokio::spawn(run(self.clone(), id.clone(), channel, jobs_rx, closed));
+        let session = run(self.clone(), id.clone(), channel, jobs_rx, closed);
+        tokio::spawn(async move {
+            session.await;
+            drop(slot);
+        });
         Ok(id)
     }
 
@@ -223,10 +237,22 @@ async fn serve(
     loop {
         tokio::select! {
             job = jobs.recv() => {
-                let Some(job) = job else { return End::Kill };
+                let Some(mut job) = job else { return End::Kill };
+                // Cancelled while it waited for the commands before it.
+                if job.reply.is_closed() {
+                    continue;
+                }
                 sessions.update(id, |e| e.busy = true);
                 let limit = Duration::from_millis(job.timeout_ms);
-                match tokio::time::timeout(limit, run_command(channel, &job.command)).await {
+                let ran = tokio::select! {
+                    r = tokio::time::timeout(limit, run_command(channel, &job.command)) => r,
+                    // The caller cancelled: the shell stops like after a timeout.
+                    _ = job.reply.closed() => {
+                        sessions.update(id, |e| (e.busy, e.broken) = (false, true));
+                        return End::Kill;
+                    }
+                };
+                match ran {
                     Err(_) => {
                         sessions.update(id, |e| (e.busy, e.broken) = (false, true));
                         let _ = job.reply.send(Err(SessionError::TimedOut(job.timeout_ms)));
@@ -271,7 +297,11 @@ async fn run_command(channel: &mut Channel<Msg>, command: &str) -> Result<Output
     let err_mark = format!("\n__SSHMCP_{mark}__\n").into_bytes();
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let (mut status, mut err_end, mut exit) = (None, None, None);
-    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    let text = |b: &[u8]| {
+        let mut c = Collected::new(OUTPUT_LIMIT);
+        c.push(b);
+        c.text()
+    };
     loop {
         match channel.wait().await {
             Some(ChannelMsg::Data { data }) => {
