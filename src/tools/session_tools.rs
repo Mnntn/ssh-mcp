@@ -36,8 +36,8 @@ fn session_err(id: &str, e: SessionError) -> ErrorData {
             invalid_err(format!("session '{id}' is broken after a timeout; {AGAIN}"))
         }
         SessionError::TimedOut(ms) => internal_err(format!(
-            "command timed out after {ms} ms; session '{id}' is broken. The command was told to \
-             stop but may still be running on the server. Check it, then {AGAIN}"
+            "command timed out after {ms} ms; session '{id}' is broken. ssh-mcp is \
+             stopping the command, but it may still be running on the server. Check it, then {AGAIN}"
         )),
         SessionError::Lost => internal_err(format!(
             "session '{id}' ended during the command (connection dropped or session closed). \

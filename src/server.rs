@@ -1250,6 +1250,18 @@ pub(crate) mod tests {
         }
     }
 
+    /// Put `dirs` first in our PATH, which the commands of the test server
+    /// inherit. For good: tests run side by side.
+    #[cfg(unix)]
+    pub(crate) fn prepend_path(dirs: &[&std::path::Path]) {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = LOCK.lock().unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let old: Vec<_> = std::env::split_paths(&path).collect();
+        let dirs = dirs.iter().map(|d| d.to_path_buf()).chain(old);
+        std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+    }
+
     /// Start the test server; returns its port and counters.
     pub(crate) async fn start_server() -> (u16, Counters) {
         start_server_with_key(TEST_SEED).await
@@ -1577,10 +1589,11 @@ pub(crate) mod tests {
             });
             tokio::time::sleep(Duration::from_millis(ms)).await;
             exec.abort();
-            if session.is_finished() {
+            session.abort();
+            // It may have been faster than the cancel.
+            if session.await.is_ok() {
                 mcp.sessions.close_server("itest-early");
             }
-            session.abort();
         }
         tokio::time::sleep(Duration::from_secs(4)).await;
         for file in std::fs::read_dir(&dir).unwrap().flatten() {
@@ -2727,11 +2740,7 @@ mode = "readonly"
         }
         // `bash -c` of the test server finds psql and kubectl on PATH. The
         // fake is in a per-test directory, so it shadows nothing else.
-        let path = std::env::var("PATH").unwrap_or_default();
-        std::env::set_var(
-            "PATH",
-            format!("{}:{}:{path}", fake.display(), pg.bin.display()),
-        );
+        super::tests::prepend_path(&[&fake, &pg.bin]);
         let (port, counters) = super::tests::start_shell_server().await;
         let sock = pg.dir.display().to_string();
         let servers = format!(

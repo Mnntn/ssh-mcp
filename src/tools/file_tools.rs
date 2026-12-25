@@ -405,7 +405,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn parallel_cron_changes_do_not_lose_lines() {
-        use crate::server::tests::{owner, start_shell_server};
+        use crate::server::tests::{owner, prepend_path, start_shell_server};
         use std::os::unix::fs::PermissionsExt;
         let (port, _) = start_shell_server().await;
         let (mcp, dir) = owner("itest-cron", port);
@@ -421,9 +421,7 @@ mod tests {
         let sudo = dir.join("sudo");
         std::fs::write(&sudo, "#!/bin/sh\nexec \"${0%/*}/$1\" \"$2\"\n").unwrap();
         std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // The test server's commands inherit our PATH.
-        let path = std::env::var("PATH").unwrap();
-        std::env::set_var("PATH", format!("{}:{path}", dir.display()));
+        prepend_path(&[&dir]);
         let calls: Vec<_> = (0..6)
             .map(|i| {
                 let mcp = mcp.clone();
@@ -437,7 +435,6 @@ mod tests {
         for call in calls {
             call.await.unwrap();
         }
-        std::env::set_var("PATH", path);
         let table = std::fs::read_to_string(dir.join("table")).unwrap();
         assert_eq!(table.lines().count(), 6, "{table}");
         std::fs::remove_dir_all(dir).ok();

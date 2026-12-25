@@ -89,15 +89,22 @@ if [ -e "$d" ]; then
     place=1
 {not_owner}  fi
 fi
-t="$dir.ssh-mcp-{id}"
+t=
 # "rwxr-x---" of `ls` as an argument of `chmod`.
 mode() {{
-  ls -ldn -- "$1" | sed "s/^.\(...\)\(...\)\(...\).*/u=\1,g=\2,o=\3/; s/-//g; s/s/xs/g; s/S/s/g; s/t/x/; s/T//"
+  ls -ldn -- "$1" | head -n 1 | sed "s/^.\(...\)\(...\)\(...\).*/u=\1,g=\2,o=\3/; s/-//g; s/s/xs/g; s/S/s/g; s/t/x/; s/T//"
 }}
 ids() {{ ls -ldn -- "$1" | {{ read -r _ _ u g _; echo "$u:$g"; }}; }}
+acl() {{ case "$(ls -ldn -- "$1")" in ??????????+*) ;; *) return 1 ;; esac; }}
+# `mktemp` and not umask: a default ACL of the directory overrides the umask.
+new() {{
+  if [ -n "${{old}}{mode}" ]; then t=$(mktemp "$dir.ssh-mcp-XXXXXX"); return; fi
+  t="$dir.ssh-mcp-{id}"
+  : > "$t"
+}}
 trap 'rm -f -- "$t"' EXIT
 trap 'exit 143' HUP INT TERM
-if [ -z "$place" ] && ! ([ -z "${{old}}{mode}" ] || umask 077; : > "$t") 2>/dev/null; then
+if [ -z "$place" ] && ! new 2>/dev/null; then
   if [ -z "$old" ]; then echo "cannot create a file in $dir" >&2; exit 1; fi
   place=1
 fi
@@ -109,7 +116,8 @@ cat > "$t"
 got=$(wc -c < "$t")
 if [ "$got" -ne {size} ]; then echo "got $got of {size} bytes; nothing was changed" >&2; exit 1; fi
 if [ -n "$old" ]; then :
-{backup}  case "$(ls -ldn -- "$d")" in ??????????+*) place=1 ;; esac
+{backup}  # Entries that the staged file got from its directory are not of the old one.
+  if acl "$d" || acl "$t"; then place=1; fi
   if [ -z "$place" ] && [ "$(ids "$d")" != "$(ids "$t")" ]; then
     chown "$(ids "$d")" "$t" 2>/dev/null || place=1
   fi
@@ -124,6 +132,8 @@ mode={place_mode}
 if [ ! -w "$d" ]; then chmod u+w "$d"; fi
 trap '' HUP INT TERM
 if {{ {{ [ -z "$mode" ] || chmod "$mode" "$d"; }} && cat "$t"; }} > "$d"; then
+  # The write cleared setuid and setgid.
+  [ -z "$mode" ] || chmod "$mode" "$d"
   echo "rewritten in place, to keep its owner, group or ACL"
 else
   trap - EXIT
@@ -139,10 +149,10 @@ fi
         } else {
             ""
         },
-        // Without a new mode only a read-only file of ours needs one: its own.
+        // Without a new mode a file of ours gets its own again.
         place_mode = match p.mode {
             Some(_) => format!("\"{old_mode}\""),
-            None => "; if [ ! -w \"$d\" ]; then mode=$(mode \"$d\"); fi".into(),
+            None => "; if [ -O \"$d\" ]; then mode=$(mode \"$d\"); fi".into(),
         },
     );
     format!(

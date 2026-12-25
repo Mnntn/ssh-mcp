@@ -169,7 +169,7 @@ authentication 60.
   note between them. The `db_*` tools have no such limit.
 - On a timeout every process of the command gets `SIGTERM`. The error says "it
   was stopped" only when none is left. Otherwise, after 3 seconds, it says "MAY
-  STILL BE RUNNING" with the session number for `ps -s`. A process that left
+  STILL BE RUNNING", with the session number for `ps -s` when it is known. A process that left
   the session (`setsid`, a systemd service) goes on. On a server without
   `/proc` (macOS, BSD) only the process group of the shell is checked. Dropbear
   gives commands no session, so there ssh-mcp cannot stop them; the error says

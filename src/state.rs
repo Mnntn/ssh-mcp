@@ -253,15 +253,18 @@ impl SshConnection {
     /// is free again in moments, for other stops. `None`: it did not run.
     async fn stop_step(self: &Arc<Self>, script: &str) -> Option<String> {
         let _turn = self.stopper.acquire().await.ok()?;
-        let run = async {
-            let mut channel = loop {
+        let open = async {
+            loop {
                 match self.request_channel().await {
-                    Opened::Channel(channel) => break channel,
+                    Opened::Channel(channel) => break Some(channel),
                     Opened::Refused(_) => tokio::time::sleep(REFUSED_RETRY).await,
-                    Opened::Failed(_) => return None,
+                    Opened::Failed(_) => break None,
                 }
-            };
-            let mut out = Vec::new();
+            }
+        };
+        let mut channel = timeout(STEP_LIMIT, open).await.ok()??;
+        let mut out = Vec::new();
+        let run = async {
             let mut ran = channel.exec(true, script).await.is_ok();
             while ran {
                 match channel.wait().await {
@@ -271,10 +274,11 @@ impl SshConnection {
                     None => break,
                 }
             }
-            let _ = channel.close().await;
-            ran.then(|| String::from_utf8_lossy(&out).into_owned())
+            ran
         };
-        timeout(STEP_LIMIT, run).await.ok().flatten()
+        let ran = timeout(STEP_LIMIT, run).await == Ok(true);
+        let _ = channel.close().await;
+        ran.then(|| String::from_utf8_lossy(&out).into_owned())
     }
 
     /// Send `SIGTERM` to every process of the command and wait a little.
@@ -1145,12 +1149,13 @@ mod tests {
         };
         let script = pid
             .script(true)
-            .replace("/proc/[0-9]*/stat", &file.display().to_string())
+            .replace("/proc/[0-9]*/stat", "\"$SMT_STAT\"")
             .replace("[ -r /proc/self/stat ]", "true")
             .replace("kill -TERM -$g", "echo group $g");
         let out = std::process::Command::new("sh")
             .arg("-c")
             .arg(script)
+            .env("SMT_STAT", &file)
             .output()
             .unwrap();
         let out = String::from_utf8(out.stdout).unwrap();
