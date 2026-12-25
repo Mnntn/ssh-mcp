@@ -87,7 +87,7 @@ ssh_job_start: { server, command: "<long cmd>" }        # returns a jobId
 ssh_job_status: { jobId, waitSeconds: 60 }              # state, exit code, last lines
 ```
 
-Repeat `ssh_job_status` until the state is no longer `running`, and check the exit code before the next step.
+Repeat `ssh_job_status` until the state is no longer `running` and has no `(child processes still running)`. Then check the exit code before the next step.
 
 ### Usage notes
 - **Sequence dependent calls.** Tool calls execute concurrently; let any prerequisite fully return before issuing calls that depend on it.

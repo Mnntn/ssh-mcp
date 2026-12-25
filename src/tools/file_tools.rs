@@ -19,12 +19,12 @@ fn invalid_err(msg: impl ToString) -> ErrorData {
     ErrorData::invalid_params(msg.to_string(), None)
 }
 
-/// The lock of [`SshMcpServer::vps_cron`] for one server.
-fn cron_lock(server: &str) -> Arc<tokio::sync::Mutex<()>> {
+/// The lock of [`SshMcpServer::vps_cron`] for one login.
+fn cron_lock(login: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
         LazyLock::new(Default::default);
     let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-    locks.entry(server.to_string()).or_default().clone()
+    locks.entry(login.to_string()).or_default().clone()
 }
 
 // ── param structs ─────────────────────────────────────────────────────────────
@@ -160,7 +160,11 @@ impl SshMcpServer {
         // A change reads the table and writes it back: one at a time per
         // server, or parallel calls lose each other's lines.
         let lock = cron_lock(&match self.resolve(&params.server).await? {
-            Resolved::Named(s) => s.name,
+            // Two names may lead to one account.
+            Resolved::Named(s) => {
+                let ep = self.endpoint(&s).await;
+                format!("{:?}@{}:{}", ep.user, ep.host, ep.port)
+            }
             Resolved::Adhoc(id) => id,
         });
         let _turn = lock.lock().await;

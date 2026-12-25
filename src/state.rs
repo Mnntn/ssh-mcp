@@ -276,7 +276,8 @@ impl SshConnection {
             }
             ran
         };
-        let ran = timeout(STEP_LIMIT, run).await == Ok(true);
+        // After the limit too: what it printed says whether a signal was sent.
+        let ran = timeout(STEP_LIMIT, run).await.unwrap_or(true);
         let _ = channel.close().await;
         ran.then(|| String::from_utf8_lossy(&out).into_owned())
     }

@@ -149,10 +149,14 @@ fi
         } else {
             ""
         },
-        // Without a new mode a file of ours gets its own again.
+        // Without a new mode ours gets its own again, but only if the write
+        // changes it: files in /proc/sys refuse any chmod.
         place_mode = match p.mode {
             Some(_) => format!("\"{old_mode}\""),
-            None => "; if [ -O \"$d\" ]; then mode=$(mode \"$d\"); fi".into(),
+            None =>
+                "; if [ -O \"$d\" ] && { [ ! -w \"$d\" ] || [ -u \"$d\" ] || [ -g \"$d\" ]; }; \
+                     then mode=$(mode \"$d\"); fi"
+                    .into(),
         },
     );
     format!(
