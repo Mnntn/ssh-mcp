@@ -124,6 +124,7 @@ impl SshMcpServer {
             Some(_) => plan_session_start(&p).command,
             None => ":".into(),
         };
+        let first = format!("{}{first}", self.env_prefix(&p.server).await?);
         let failed = match self.sessions.send(&id, &first, START_TIMEOUT_MS).await {
             Ok(Output {
                 exit_code: 0,

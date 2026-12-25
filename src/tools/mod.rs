@@ -4,6 +4,7 @@ pub mod file_tools;
 pub mod group_tools;
 pub mod health_tools;
 pub mod host_key_tools;
+pub mod job_tools;
 pub mod service_tools;
 pub mod session_tools;
 pub mod ssh_tools;
@@ -58,6 +59,7 @@ pub(crate) fn plan_call(
     use file_tools::*;
     use health_tools::*;
     use host_key_tools::*;
+    use job_tools::*;
     use service_tools::*;
     use session_tools::*;
     use ssh_tools::*;
@@ -131,6 +133,22 @@ pub(crate) fn plan_call(
             Planned {
                 server: Some(session_server(&p.session_id)?.to_string()),
                 plan: plan_session_send(&p),
+            }
+        }
+        "ssh_job_start" => remote!(JobStartParams, plan_job_start),
+        "ssh_job_list" => remote!(JobListParams, ok(plan_job_list)),
+        "ssh_job_status" => {
+            let (server, plan) = plan_job_status(&parse(args)?)?;
+            Planned {
+                server: Some(server),
+                plan,
+            }
+        }
+        "ssh_job_cancel" => {
+            let (server, plan) = plan_job_cancel(&parse(args)?)?;
+            Planned {
+                server: Some(server),
+                plan,
             }
         }
         "db_list" => db!(DbListParams, plan_db_list),

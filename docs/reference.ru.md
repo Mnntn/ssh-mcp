@@ -97,6 +97,16 @@ host_key = "accept-new"
 
 `ssh_list_servers` показывает имя, источник, адрес, пользователя, описание, группы, поля политики, состояние соединения и ошибку конфигурации. Секретов в ответе нет.
 
+### Переменные окружения сервера
+
+```toml
+[servers.web.env]
+KUBECONFIG = "/etc/rancher/k3s/k3s.yaml"
+PATH = "$HOME/bin:$PATH"
+```
+
+Переменные действуют в `ssh_exec`, `ssh_execute_group`, сессиях и фоновых задачах. `$NAME` и `${NAME}` раскрываются на сервере, другой синтаксис shell — нет. Политика и журнал аудита видят команду без них. Не храните здесь секреты. `ssh_list_servers` показывает только имена.
+
 ## Группы серверов
 
 `ssh_execute_group` выполняет одну команду на всех серверах группы. Группа — это все серверы инвентаря, у которых в `groups` есть её имя. Алиасы `~/.ssh/config` и разовые подключения в группы не входят. Если серверов с таким именем нет, вызов получает отказ.
@@ -116,6 +126,15 @@ host_key = "accept-new"
 Политика проверяется для каждого сервера отдельно, как при `ssh_exec` (класс C): один сервер может выполнить команду, а другой отклонить. Вопросы `confirm = "writes"` идут по одному. Журнал аудита получает свои строки на каждый сервер с общим полем `group_id`.
 
 Ответ — JSON с итогом и результатом по каждому серверу: `allowed` (`exit_code`, `stdout`, `stderr`, а при сбое `error`), `denied` (`reason`) или `skipped`.
+
+## Фоновые задачи
+
+`ssh_job_start` запускает команду отдельно от SSH-соединения и возвращает `jobId`. Задача переживает обрыв связи и закрытие чата. `ssh_job_status` с `waitSeconds` ждёт её завершения. `ssh_job_cancel` останавливает задачу вместе с дочерними процессами. `ssh_job_list` показывает задачи сервера.
+
+- Состояние лежит на сервере в `~/.local/state/ssh-mcp/jobs`: команда, вывод (stdout и stderr вместе, без лимита размера) и код выхода. При запуске новой задачи ssh-mcp удаляет те, что закончились больше недели назад.
+- Политика проверяет команду как в `ssh_exec` (класс C). Статус, список и отмена разрешены в любом режиме.
+- На сервере нужен `setsid` (util-linux, BusyBox) или `perl`.
+- Если в `logind.conf` стоит `KillUserProcesses=yes`, systemd завершает задачи пользователя после выхода. Помогает `loginctl enable-linger`.
 
 ## Файлы
 
@@ -248,7 +267,7 @@ __SSH_MCP_SQL__
 
 - **R** — чтение: `db_list`, `db_query`, `vps_system_stats`, `vps_logs`, `vps_file_read`, `ssh_download_file`, `ssh_list_files`, `ssh_sync` с сервера или с `dryRun`, `vps_health_check`, а также действия чтения у `vps_process`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`, `ssh_session_start` (`cwd` проверяется как `cd '<путь>'`).
 - **W** — запись, команду строит ssh-mcp: `db_dump`, `ssh_upload_file` (проверяется как `sftp put '<путь>'`), `ssh_write_file` (проверяется как `write '<путь>' (<N> bytes, …)`), `ssh_sync` на сервер, `vps_process kill`, `vps_file_ops` кроме `find`, `vps_cron add|remove`, `vps_docker start|stop|restart|pull`, `ubuntu_service_control start|stop|restart|reload|enable|disable`, `ssh_tunnel_create` (раздел «Туннели»).
-- **C** — команда агента: `ssh_exec`, `ssh_execute_group` (на каждом сервере), `vps_docker exec`, `ssh_session_send`.
+- **C** — команда агента: `ssh_exec`, `ssh_execute_group` (на каждом сервере), `vps_docker exec`, `ssh_session_send`, `ssh_job_start`.
 - **L** — локальные: `ssh_list_servers`, `ssh_connect`, `ssh_disconnect`, `ssh_tunnel_list`, `ssh_tunnel_close`, `ssh_host_key`, `ssh_session_list`, `ssh_session_close`. Политика их не проверяет, кроме `ssh_host_key accept|remove`: в `readonly` отказ, в `restricted` вопрос всегда, в `unrestricted` вопрос, если `confirm = "writes"`.
 
 Режимы:

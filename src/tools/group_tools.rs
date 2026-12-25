@@ -95,7 +95,9 @@ impl Job {
             cancel: &self.cancel,
             group: Some(&self.call),
         };
-        let exec = self.server.exec(name, &self.plan.command, self.timeout);
+        let exec = self
+            .server
+            .exec_agent(name, &self.plan.command, self.timeout);
         match self.server.checked_run(call, exec).await {
             Ok(Checked::Ran(Ok((code, stdout, stderr)))) => (
                 json!({"server": name, "status": "allowed", "exit_code": code,

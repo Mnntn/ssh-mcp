@@ -39,6 +39,7 @@ ssh_exec         { server, command, cwd?, timeout? } -> exit_code / stdout / std
 |------|------|
 | Any systemd unit (status/start/stop/enable/logs) | `ubuntu_service_control` |
 | Docker ps/start/stop/restart/logs/exec/pull/inspect | `vps_docker` |
+| Run a long command (upgrade, build, backup) | `ssh_job_start`, then `ssh_job_status` with `waitSeconds` |
 | Write text to a file (config, script, .env) | `ssh_write_file` |
 | Upload / download / list files | `ssh_upload_file`, `ssh_download_file`, `ssh_list_files` |
 

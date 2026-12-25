@@ -531,8 +531,7 @@ fn signal_exit_code(signal: &Sig) -> i32 {
 ///
 /// `timeout_ms` limits first the wait for a free channel, then the command.
 /// On a timeout the command gets `SIGTERM` (see [`Running`]) and the error
-/// carries the output so far. For long operations prefer running detached
-/// and polling a log file. `limit` is the size of each stream that is kept.
+/// carries the output so far. `limit` is the size of each stream that is kept.
 ///
 /// A command ended by a signal has the exit code 128 + the signal's number.
 /// Exit code -1: the server closed the channel without a status.
@@ -616,7 +615,7 @@ pub async fn exec_command(
         Err(_) => {
             return Err(ExecError::Failed(format!(
                 "command timed out after {timeout_ms} ms (remote command signaled to terminate; \
-                 for long-running operations run them detached and poll a log file){}",
+                 run long operations with ssh_job_start){}",
                 partial()
             )))
         }
