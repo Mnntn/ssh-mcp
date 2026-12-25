@@ -225,6 +225,7 @@ report
     )
 }
 
+/// `kill` without `--` before the group: dash takes that for a number.
 fn cancel_script(id: &str) -> String {
     on_job(
         id,
@@ -233,12 +234,12 @@ fn cancel_script(id: &str) -> String {
             r#"if [ "$(state "$j")" != running ]; then echo "the job had already ended"; report; exit 0; fi
 p=$(cat "$j/pid")
 : >"$j/cancelled"
-kill -TERM -- "-$p"
+kill -TERM "-$p"
 n=0
-while kill -0 -- "-$p" 2>/dev/null && [ $n -lt {CANCEL_SECONDS} ]; do sleep 1; n=$((n+1)); done
-if kill -0 -- "-$p" 2>/dev/null; then
+while kill -0 "-$p" 2>/dev/null && [ $n -lt {CANCEL_SECONDS} ]; do sleep 1; n=$((n+1)); done
+if kill -0 "-$p" 2>/dev/null; then
   echo "it did not end in {CANCEL_SECONDS} s after SIGTERM and was killed"
-  kill -KILL -- "-$p"
+  kill -KILL "-$p"
   [ -e "$j/exit" ] || {{ date +%s >"$j/finished"; echo 137 >"$j/exit"; }}
 fi
 report
