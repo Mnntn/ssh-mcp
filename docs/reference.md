@@ -188,7 +188,10 @@ it with its child processes; `ssh_job_list` shows the jobs of a server.
   allowed in every mode.
 - The server needs `setsid` (util-linux, BusyBox) or `perl`.
 - With `KillUserProcesses=yes` in `logind.conf`, systemd ends the jobs of a
-  user who logs out, unless `loginctl enable-linger` is set.
+  user who logs out. Set it to `no`, or list the user in `KillExcludeUsers`.
+- `exited 0 (child processes still running)`: the command ended but left
+  processes in the background. `ssh_job_cancel` stops them. It works only under
+  the server name that started the job.
 
 ## Files
 

@@ -8,7 +8,12 @@
 //! - `pid`, `ident`: the group leader, and what tells it from a later process
 //!   with the same number (boot id and start time);
 //! - `started`, `finished`: Unix times; `exit`: the exit code, written last;
-//! - `cancelled`: present after `ssh_job_cancel`.
+//! - `cancelled`: present after `ssh_job_cancel`;
+//! - `server`: the name it was started under, whose policy allowed it.
+//!
+//! The leader stays until the last process of its group ends. So a child the
+//! command left behind can still be stopped, and the group's number is not
+//! given to other processes meanwhile.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -18,6 +23,7 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::inventory::Resolved;
 use crate::policy::{shell_quote, Class, Plan};
 use crate::server::SshMcpServer;
 use crate::state::OUTPUT_LIMIT;
@@ -112,8 +118,8 @@ pub(crate) fn plan_job_status(p: &JobStatusParams) -> Result<(String, Plan), Str
     Ok((server.to_string(), plan))
 }
 
-/// Class R although it stops a process: it reaches only jobs that the policy
-/// let an agent start, like closing a shell session.
+/// Class R although it stops a process: it reaches only jobs started under the
+/// same server name, so the policy of that name allowed them.
 pub(crate) fn plan_job_cancel(p: &JobCancelParams) -> Result<(String, Plan), String> {
     let (server, id) = split_id(&p.job_id)?;
     let plan = Plan::new(Class::R, None, format!("job cancel {id}"));
@@ -128,7 +134,8 @@ pub(crate) fn plan_job_list(_: &JobListParams) -> Plan {
 
 /// Definitions shared by the scripts. `state <dir>` prints one line:
 /// `running`, `exited <code>`, `cancelled <code>`, `lost` (the process is
-/// gone without an exit code: killed, or the server restarted).
+/// gone without an exit code: killed, or the server restarted). `alive`: some
+/// process of the job is left, also after its command has ended.
 const COMMON: &str = r#"
 jobs="${XDG_STATE_HOME:-$HOME/.local/state}/ssh-mcp/jobs"
 ident() {
@@ -143,7 +150,9 @@ alive() {
 state() {
   if [ ! -e "$1/exit" ] && alive "$1"; then echo running; return; fi
   if [ -e "$1/cancelled" ]; then w=cancelled; else w=exited; fi
-  if [ -e "$1/exit" ]; then echo "$w $(cat "$1/exit")"; else echo lost; fi
+  if [ ! -e "$1/exit" ]; then echo lost; return; fi
+  if alive "$1"; then more=' (child processes still running)'; else more=; fi
+  echo "$w $(cat "$1/exit")$more"
 }
 "#;
 
@@ -159,6 +168,11 @@ echo $$ >"$1/pid.new"; mv "$1/pid.new" "$1/pid"
 while :; do wait "$c"; r=$?; kill -0 "$c" 2>/dev/null || break; done
 date +%s >"$1/finished"
 echo "$r" >"$1/exit.new"; mv "$1/exit.new" "$1/exit"
+# Children the command left have another parent now; `ps` itself has us.
+while { ps -A -o pid= -o ppid= -o pgid= || ps -o pid,ppid,pgid; } >"$1/ps" 2>/dev/null
+  awk -v g=$$ '$3 == g && $1 != g && $2 != g { n = 1 } END { exit !n }' "$1/ps"
+do sleep 2; done
+rm -f "$1/ps"
 "#;
 
 fn sh(script: &str) -> String {
@@ -166,16 +180,16 @@ fn sh(script: &str) -> String {
 }
 
 /// Reads the command from stdin. Also removes jobs that ended over a week ago.
-fn start_script(id: &str) -> String {
+fn start_script(id: &str, name: &str) -> String {
     sh(&format!(
         r#"
 umask 077
 mkdir -p "$jobs" || exit 1
 find "$jobs" -mindepth 1 -maxdepth 1 -type d -mtime +7 2>/dev/null | while read -r old; do
-  case "$(state "$old")" in running) ;; *) rm -rf -- "$old" ;; esac
+  alive "$old" || rm -rf -- "$old"
 done
 j="$jobs/{id}"
-mkdir "$j" && cat >"$j/cmd" || exit 1
+mkdir "$j" && cat >"$j/cmd" && printf '%s\n' {name} >"$j/server" || exit 1
 if command -v setsid >/dev/null 2>&1; then
   setsid sh -c {runner} ssh-mcp-job "$j" </dev/null >"$j/log" 2>&1 &
 elif command -v perl >/dev/null 2>&1; then
@@ -185,10 +199,14 @@ else
 fi
 n=0
 while [ ! -e "$j/pid" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n+1)); done
-if [ ! -e "$j/pid" ]; then echo "the job did not start: $(cat "$j/log")" >&2; exit 1; fi
+if [ ! -e "$j/pid" ]; then
+  echo "job {id} has not confirmed its start in 5 s; it may still start. Look at ssh_job_list before you start it again. $(cat "$j/log")" >&2
+  exit 1
+fi
 echo "log: $j/log"
 "#,
-        runner = shell_quote(RUNNER)
+        runner = shell_quote(RUNNER),
+        name = shell_quote(name),
     ))
 }
 
@@ -226,14 +244,19 @@ report
 }
 
 /// `kill` without `--` before the group: dash takes that for a number.
-fn cancel_script(id: &str) -> String {
+fn cancel_script(id: &str, name: &str) -> String {
     on_job(
         id,
         20,
         &format!(
-            r#"if [ "$(state "$j")" != running ]; then echo "the job had already ended"; report; exit 0; fi
+            r#"by=$(cat "$j/server")
+if [ "$by" != {name} ]; then
+  echo "the job was started as server '$by'; cancel it under that name" >&2; exit 1
+fi
+if ! alive "$j"; then echo "the job had already ended"; report; exit 0; fi
 p=$(cat "$j/pid")
-: >"$j/cancelled"
+if [ -e "$j/exit" ]; then echo "the command had already ended; stopping its child processes"
+else : >"$j/cancelled"; fi
 kill -TERM "-$p"
 n=0
 while kill -0 "-$p" 2>/dev/null && [ $n -lt {CANCEL_SECONDS} ]; do sleep 1; n=$((n+1)); done
@@ -241,9 +264,11 @@ if kill -0 "-$p" 2>/dev/null; then
   echo "it did not end in {CANCEL_SECONDS} s after SIGTERM and was killed"
   kill -KILL "-$p"
   [ -e "$j/exit" ] || {{ date +%s >"$j/finished"; echo 137 >"$j/exit"; }}
+  sleep 1
 fi
 report
-"#
+"#,
+            name = shell_quote(name)
         ),
     )
 }
@@ -261,6 +286,15 @@ done
 // ── tools ────────────────────────────────────────────────────────────────────
 
 impl SshMcpServer {
+    /// The name a job belongs to. One-off connections share the policy of
+    /// `[defaults]` and get a new ID each time, so they share one name.
+    async fn job_owner(&self, server: &str) -> Result<String, ErrorData> {
+        Ok(match self.resolve(server).await? {
+            Resolved::Named(s) => s.name,
+            Resolved::Adhoc(_) => "adhoc".into(),
+        })
+    }
+
     /// Run a job script; the text it printed, or its error.
     async fn job_script(
         &self,
@@ -292,10 +326,11 @@ impl SshMcpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let command = plan_job_start(&p).map_err(invalid_err)?.command;
         let id = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        let name = self.job_owner(&p.server).await?;
         let out = self
             .job_script(
                 &p.server,
-                &start_script(id),
+                &start_script(id, &name),
                 Some(format!("{command}\n").as_bytes()),
                 30_000,
             )
@@ -323,15 +358,16 @@ impl SshMcpServer {
     }
 
     #[tool(
-        description = "Stop a background job and its child processes: SIGTERM, then SIGKILL after 10 seconds. Returns its final state."
+        description = "Stop a background job and its child processes: SIGTERM, then SIGKILL after 10 seconds. Also stops child processes that a finished command left. Returns the final state."
     )]
     async fn ssh_job_cancel(
         &self,
         Parameters(p): Parameters<JobCancelParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let (server, id) = split_id(&p.job_id).map_err(invalid_err)?;
+        let name = self.job_owner(server).await?;
         let out = self
-            .job_script(server, &cancel_script(id), None, 60_000)
+            .job_script(server, &cancel_script(id, &name), None, 60_000)
             .await?;
         Ok(CallToolResult::success(vec![Content::text(out)]))
     }
@@ -392,10 +428,13 @@ mod tests {
         // Jobs of the test stay out of the home directory.
         let inv = dir.join("servers.toml");
         let mut toml = std::fs::read_to_string(&inv).unwrap();
-        toml.push_str(&format!(
-            "[servers.itest-job.env]\nXDG_STATE_HOME = {:?}\nGREETING = \"it's $HOME\"\n",
-            dir.join("state")
-        ));
+        let (_, table) = toml.split_once("]\n").unwrap();
+        let state = format!("XDG_STATE_HOME = {:?}\n", dir.join("state"));
+        toml = format!(
+            "{toml}[servers.itest-job.env]\n{state}GREETING = \"it's $HOME\"\n\
+             [servers.itest-job-ro]\n{table}[servers.itest-job-ro.env]\n{state}"
+        );
+        std::env::set_var("SSH_MCP_ITEST_JOB_RO_PASSWORD", "pw");
         std::fs::write(&inv, toml).unwrap();
 
         let start = |cmd: String| {
@@ -448,13 +487,36 @@ mod tests {
             let out = text(mcp.ssh_job_cancel(Parameters(p)).await.unwrap());
             assert!(out.contains(&format!("state: cancelled {end}")), "{out}");
         }
+        // A child left by a finished command can still be stopped.
+        let left = dir.join("left");
+        let cmd = format!("(sleep 6; touch '{}') & exit 0", left.display());
+        let id2 = start(cmd).await;
+        let out = status(&id2, 10).await;
+        assert!(
+            out.starts_with("state: exited 0 (child processes still running)"),
+            "{out}"
+        );
+        let cancel = |id: String| {
+            let p = serde_json::from_value(json!({"jobId": id})).unwrap();
+            let mcp = mcp.clone();
+            async move { mcp.ssh_job_cancel(Parameters(p)).await }
+        };
+        // Another name for the same account has its own policy.
+        let other = id2.replace("itest-job", "itest-job-ro");
+        let e = cancel(other).await.unwrap_err();
+        assert!(e.message.contains("started as server 'itest-job'"), "{e}");
+        let out = text(cancel(id2.clone()).await.unwrap());
+        assert!(out.contains("state: exited 0\n"), "{out}");
+        let out = text(cancel(id2).await.unwrap());
+        assert!(out.starts_with("the job had already ended"), "{out}");
+
         let p = serde_json::from_value(json!({"server": "itest-job"})).unwrap();
         let list = text(mcp.ssh_job_list(Parameters(p)).await.unwrap());
-        assert_eq!(list.lines().count(), 3, "{list}");
+        assert_eq!(list.lines().count(), 4, "{list}");
         assert!(list.contains(&format!("{id}|exited 7|")), "{list}");
         assert!(!list.contains("XDG_STATE_HOME"), "{list}");
         tokio::time::sleep(Duration::from_secs(5)).await;
-        assert!(!soft.exists() && !hard.exists(), "children were stopped");
+        assert!(!soft.exists() && !hard.exists() && !left.exists());
         std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -114,6 +114,7 @@ impl SshMcpServer {
         &self,
         Parameters(p): Parameters<SessionStartParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        let env = self.env_prefix(&p.server).await?;
         let (server, channel, slot) = self.shell(&p.server).await?;
         let id = self
             .sessions
@@ -124,7 +125,7 @@ impl SshMcpServer {
             Some(_) => plan_session_start(&p).command,
             None => ":".into(),
         };
-        let first = format!("{}{first}", self.env_prefix(&p.server).await?);
+        let first = format!("{env}{first}");
         let failed = match self.sessions.send(&id, &first, START_TIMEOUT_MS).await {
             Ok(Output {
                 exit_code: 0,
