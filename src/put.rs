@@ -8,6 +8,7 @@ use rmcp::ErrorData;
 
 use crate::policy::shell_quote;
 use crate::server::SshMcpServer;
+use crate::state::EXEC_REFUSED;
 
 /// Options of one write.
 #[derive(Default)]
@@ -47,21 +48,27 @@ pub(crate) fn remote_path(path: &str) -> &str {
 /// The script. `size` is the number of bytes that must arrive.
 ///
 /// - A symlink stays; its target is replaced.
-/// - `cp -p` gives the staged file the owner and mode of the old one.
-/// - When we could not give the new file its old owner, or may not create
-///   files in the directory, the old file is rewritten in place.
+/// - Nobody else can open the staged file before it has its final mode.
+/// - `cp -p` gives it the owner, group and mode of the old one.
+/// - When we could not give the new file its old owner or group, or may not
+///   create files in the directory, the old file is rewritten in place.
 fn script(p: &Put, size: usize, id: &str) -> String {
+    // `=rw` stands for the default mode of a new file: chmod applies the umask.
+    let numeric = |m: &str| m.starts_with(|c: char| c.is_ascii_digit());
+    let new_mode = match p.mode {
+        None => "=rw".to_string(),
+        Some(m) if numeric(m) => m.to_string(),
+        Some(m) => format!("=rw,{m}"),
+    };
     let mode = p
         .mode
-        .map(|m| format!("chmod {m} \"$t\"\n"))
+        .map(|m| format!("  chmod {m} \"$t\"\n"))
         .unwrap_or_default();
     let backup = if p.backup {
         format!("  cp -p -- \"$d\" \"$d.bak-{id}\"\n  echo \"backup: $d.bak-{id}\"\n")
     } else {
         String::new()
     };
-    // A secret must not be readable before `chmod`.
-    let umask = if p.mode.is_some() { "umask 077; " } else { "" };
     let script = format!(
         r#"set -eu
 echo {READY}
@@ -79,34 +86,43 @@ if [ -e "$d" ]; then
 {not_owner}  fi
 fi
 t="$dir.ssh-mcp-{id}"
+ids() {{ ls -ldn -- "$1" | {{ read -r _ _ u g _; echo "$u:$g"; }}; }}
 trap 'rm -f -- "$t"' EXIT
 trap 'exit 143' HUP INT TERM
-if [ -z "$place" ] && ! ({umask}: > "$t") 2>/dev/null; then
+if [ -z "$place" ] && ! (umask 077; : > "$t") 2>/dev/null; then
   if [ -z "$old" ]; then echo "cannot create a file in $dir" >&2; exit 1; fi
   place=1
 fi
+if [ -z "$place" ] && [ -n "$old" ]; then
+  cp -p -- "$d" "$t"
+  if [ "$(ids "$d")" != "$(ids "$t")" ]; then rm -f -- "$t"; place=1; fi
+fi
+ro=
 if [ -n "$place" ]; then
   if [ ! -w "$d" ]; then echo "no permission to write $d" >&2; exit 1; fi
   t=$(mktemp)
-elif [ -n "$old" ]; then
-  cp -p -- "$d" "$t"
+else
+  if [ -z "$old" ]; then chmod {new_mode} "$t"; else :
+{mode}  fi
+  if [ ! -w "$t" ]; then ro=1; chmod u+w "$t"; fi
 fi
-[ -n "$place" ] || {{ :
-{mode}}}
 cat > "$t"
 got=$(wc -c < "$t")
 if [ "$got" -ne {size} ]; then echo "got $got of {size} bytes; nothing was changed" >&2; exit 1; fi
 if [ -n "$old" ]; then :
 {backup}fi
 if [ -n "$place" ]; then
-  cat "$t" > "$d"
-  echo "rewritten in place, to keep the owner of the file"
-{place_mode}else
+  {{ :
+{place_mode}  cat "$t"; }} > "$d"
+  echo "rewritten in place, to keep the owner and group of the file"
+else
+  if [ -n "$ro" ]; then chmod u-w "$t"; fi
   mv -f -- "$t" "$d"
 fi
 "#,
         path = shell_quote(remote_path(p.path)),
         // Only the owner may change the mode: refuse before anything is written.
+        // The file is open before `place_mode`, so the new mode may forbid writing.
         not_owner = if p.mode.is_some() {
             "    echo \"another user owns $d: cannot set permissions, nothing was changed\" >&2; exit 1\n"
         } else {
@@ -135,7 +151,11 @@ impl SshMcpServer {
         let command = script(p, data.len(), id);
         let (code, out, err) = self
             .exec_input(server, &command, Some(data), TIMEOUT_MS, 20_000)
-            .await?;
+            .await
+            .or_else(|e| match e.message.contains(EXEC_REFUSED) {
+                true => Ok((-1, String::new(), EXEC_REFUSED.into())),
+                false => Err(e),
+            })?;
         // A login message may come before the marker.
         let Some((_, notes)) = out.split_once(READY) else {
             return Ok(Outcome::NoShell(format!(
@@ -236,6 +256,11 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// Tests share a directory, so each write needs its own staged file.
+    fn test_id() -> String {
+        uuid::Uuid::new_v4().simple().to_string()
+    }
+
     fn run(script: String, data: &[u8]) -> (bool, String) {
         use std::io::Write;
         use std::process::{Command, Stdio};
@@ -253,6 +278,77 @@ mod tests {
         (out.status.success(), text)
     }
 
+    /// The commands of a test: a script with `from` replaced by `to`.
+    fn patched(p: &Put, size: usize, from: &str, to: &str) -> String {
+        let script = script(p, size, &test_id());
+        assert!(script.contains(from), "{script}");
+        script.replace(from, to)
+    }
+
+    #[test]
+    fn modes_of_new_and_read_only_files() {
+        let file = std::env::temp_dir().join(format!("smt-{}", uuid::Uuid::new_v4().simple()));
+        let path = file.display().to_string();
+        let write = |mode| {
+            let p = Put {
+                path: &path,
+                mode,
+                ..Put::default()
+            };
+            let umask = format!("umask 022; {}", script(&p, 3, &test_id()));
+            let (ok, out) = run(umask, b"new");
+            assert!(ok, "{out}");
+        };
+        for (m, want) in [
+            (None, 0o644),
+            (Some("400"), 0o400),
+            (Some("+x"), 0o755),
+            (Some("go-rwx"), 0o600),
+        ] {
+            write(m);
+            assert_eq!(mode(&file), want, "{m:?}");
+            std::fs::remove_file(&file).unwrap();
+        }
+        // A read-only file of ours keeps its mode.
+        std::fs::write(&file, "old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        write(None);
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(mode(&file), 0o444);
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// `cp -p` drops a group we are not in; the file must keep it.
+    #[test]
+    fn a_file_with_a_foreign_group_is_rewritten_in_place() {
+        use std::os::unix::fs::MetadataExt;
+        let file = std::env::temp_dir().join(format!("smt-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&file, "old text").unwrap();
+        let inode = std::fs::metadata(&file).unwrap().ino();
+        let path = file.display().to_string();
+        let p = Put {
+            path: &path,
+            mode: Some("400"),
+            ..Put::default()
+        };
+        let differ = patched(&p, 3, r#""$(ids "$d")" != "$(ids "$t")""#, "1 = 1");
+        let (ok, out) = run(differ, b"new");
+        assert!(ok && out.contains("rewritten in place"), "{out}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(mode(&file), 0o400);
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_server_that_refuses_commands_is_known_at_once() {
+        let (port, _) = crate::server::tests::start_server().await;
+        let (mcp, dir) = owner("itest-refuse", port);
+        let e = mcp.exec("itest-refuse", "refuse", 60_000).await;
+        assert!(e.unwrap_err().message.contains(EXEC_REFUSED));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// Another user's file that we may write to: the same inode stays.
     #[test]
     fn a_file_of_another_owner_is_rewritten_in_place() {
@@ -266,7 +362,7 @@ mod tests {
             ..Put::default()
         };
         let check = r#"[ ! -O "$d" ] && [ "$(id -u)" != 0 ]"#;
-        let script = script(&p, 3, "x");
+        let script = script(&p, 3, &test_id());
         assert!(script.contains(check));
         let (ok, out) = run(script.replace(check, "true"), b"new");
         assert!(ok && out.contains("rewritten in place"), "{out}");
@@ -277,7 +373,7 @@ mod tests {
             mode: Some("600"),
             ..p
         };
-        let script = super::script(&p, 3, "x").replace(check, "true");
+        let script = super::script(&p, 3, &test_id()).replace(check, "true");
         let (ok, out) = run(script, b"bad");
         assert!(!ok && out.contains("cannot set permissions"), "{out}");
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
@@ -294,7 +390,7 @@ mod tests {
             path: &path,
             ..Put::default()
         };
-        let (ok, out) = run(script(&p, 10, "x"), b"half");
+        let (ok, out) = run(script(&p, 10, &test_id()), b"half");
         assert!(!ok && out.contains("4 of 10 bytes"), "{out}");
         assert_eq!(std::fs::read(&file).unwrap(), b"old");
         std::fs::remove_file(&file).ok();

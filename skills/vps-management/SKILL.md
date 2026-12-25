@@ -80,12 +80,11 @@ Run these the same way every time so results are predictable and safe.
 `ubuntu_service_control status` → `vps_logs` (the unit's journal) → fix the root cause → restart → verify `is-active`. Escalate to reboot only if a unit can't be recovered in place.
 
 ### Long-running operations (the reliable pattern)
-`ssh_exec`'s timeout now **terminates** the remote command and returns an error (best-effort — OpenSSH may ignore the signal on a non-PTY exec). For multi-minute work (big upgrades, image pulls, DB restores), don't just raise the timeout — run it **detached and poll a log file**:
+`ssh_exec`'s timeout **stops** the remote command and returns an error. If the error says `MAY STILL BE RUNNING`, check the process group before you start the command again. For multi-minute work (big upgrades, image pulls, DB restores), don't just raise the timeout — run it as a **background job**, which survives a dropped connection:
 
 ```
-ssh_exec: nohup bash -c '<long cmd>; echo "[[DONE rc=$?]]" >> /root/op.log' >/root/op.log 2>&1 & echo launched
-# then poll every ~15–20s:
-ssh_exec: grep -c "\[\[DONE" /root/op.log; tail -3 /root/op.log
+ssh_job_start: { server, command: "<long cmd>" }        # returns a jobId
+ssh_job_status: { jobId, waitSeconds: 60 }              # state, exit code, last lines
 ```
 
 ### Usage notes

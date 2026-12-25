@@ -17,11 +17,10 @@
 For tools targeting a single host, pass its name as `server`; the connection opens on
 first use. `ssh_connect` is only for one-off hosts that are not configured.
 
-On timeout, `ssh_exec` (and the `vps_*`/`ubuntu_*` tools) return an error and make a
-best-effort attempt to terminate the remote command. The attempt is not guaranteed —
-OpenSSH may ignore a signal on a non-PTY exec channel. `vps_docker` accepts an optional
-`timeoutMs`. For operations that can run for minutes, run them detached and poll a log
-file rather than relying on a long timeout (see the `vps-management` skill).
+On timeout, `ssh_exec` (and the `vps_*`/`ubuntu_*` tools) stop the remote command and
+return an error that says whether it ended (see [Command results](#command-results)). `vps_docker` accepts an optional
+`timeoutMs`. For operations that can run for minutes, use
+[background jobs](#background-jobs).
 
 ## Skills (`skills/`)
 
@@ -159,8 +158,8 @@ can swallow the completion marker. Open a new session after a timeout.
 ### Command results
 
 Calls to one server run in parallel, each on its own channel of one
-connection. Commands, SFTP and sessions share 10 channels, the `MaxSessions`
-default of sshd. When all are busy, `ssh_exec` waits up to its `timeout`; the
+connection. Commands, SFTP and sessions share 9 channels; the tenth of the
+`MaxSessions` default of sshd is for stopping commands. When all are busy, `ssh_exec` waits up to its `timeout`; the
 error then says that the command was not sent. Connecting may take 20 seconds,
 authentication 60.
 
@@ -168,8 +167,14 @@ authentication 60.
   note in stderr. `-1` means that the server closed the channel without a code.
 - Of a stream over 200 KB only the first and last 100 KB come back, with a
   note between them. The `db_*` tools have no such limit.
-- On a timeout the command gets `SIGTERM`. The `ssh_exec` error includes the
+- On a timeout the command and its child processes get `SIGTERM`. The error
+  says "it was stopped" or, when some process is left after 3 seconds, "MAY
+  STILL BE RUNNING" with the process group. A process that detached itself
+  (`setsid`, a systemd service) goes on. The `ssh_exec` error includes the
   output so far; the audit log does not.
+- To find the process, ssh-mcp puts `sh -c 'echo "ssh-mcp-<id> $PPID" >&2'; `
+  before each command and takes that line out of stderr. An account with a
+  forced `command=` sees it in `SSH_ORIGINAL_COMMAND`.
 - A cancelled call also stops its command, and breaks its session. A client
   that only disconnects does not stop it.
 - Stdin is empty.
@@ -202,7 +207,10 @@ path that is absolute or starts with `~/`.
 
 - The data is staged next to the target, its size is checked, then it is moved
   into place. A dropped connection leaves the old file as it was.
-- An existing file keeps its mode and owner, and a symlink stays a symlink.
+- An existing file keeps its mode, owner and group, and a symlink stays a
+  symlink. The file gets a new inode, so a hard link or a container that mounts
+  this single file keeps the old content.
+- The remote path of a write must not contain `..`.
   When the login user does not own the file, it is rewritten in place instead,
   which is not atomic.
 - The account needs a POSIX `sh`. Uploads to an SFTP-only account go straight

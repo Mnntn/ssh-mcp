@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     sync::Arc,
 };
 
@@ -11,6 +11,7 @@ use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, timeout_at, Duration, Instant};
 
 use crate::known_hosts::HostCheck;
+use crate::policy::shell_quote;
 
 /// SSH client handler. Judges the server's host key with the known_hosts
 /// files (ADR section 4); see [`HostCheck`].
@@ -96,12 +97,18 @@ pub struct SshConnection {
     pub username: String,
     /// One permit per open session channel.
     slots: Arc<Semaphore>,
+    /// The channel that stops commands, one at a time.
+    stopper: Semaphore,
+    /// Channels we closed while their command went on. The server still
+    /// counts them, so it may refuse new ones for no reason we can see.
+    stuck: AtomicUsize,
 }
 
 /// Session channels on one connection: commands, SFTP and shell sessions
-/// together. sshd allows 10 by default (`MaxSessions`). Port forwarding does
-/// not count.
-pub const MAX_CHANNELS: usize = 10;
+/// together. sshd allows 10 by default (`MaxSessions`); the last one is for
+/// stopping a command (see [`SshConnection::kill`]). Port forwarding does not
+/// count.
+pub const MAX_CHANNELS: usize = 9;
 
 /// How long the server may take to answer a request for a channel. A dead
 /// connection is replaced after this time.
@@ -111,8 +118,18 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const REFUSED_RETRY: Duration = Duration::from_millis(200);
 
 /// A place among the [`MAX_CHANNELS`] of a connection. Keep it as long as the
-/// channel is open.
-pub type ChannelSlot = OwnedSemaphorePermit;
+/// channel is open. It also keeps the connection open after another one has
+/// taken its place in the pool.
+pub struct ChannelSlot {
+    conn: Arc<SshConnection>,
+    _permit: OwnedSemaphorePermit,
+}
+
+enum Opened {
+    Channel(Channel<Msg>),
+    Refused(russh::ChannelOpenFailure),
+    Failed(String),
+}
 
 impl SshConnection {
     pub fn new(
@@ -127,6 +144,29 @@ impl SshConnection {
             port,
             username,
             slots: Arc::new(Semaphore::new(MAX_CHANNELS)),
+            stopper: Semaphore::new(1),
+            stuck: AtomicUsize::new(0),
+        }
+    }
+
+    /// Ask the server for a session channel once.
+    async fn request_channel(self: &Arc<Self>) -> Opened {
+        // In a task of its own: if this call is dropped while the server
+        // answers, the channel is closed instead of staying open.
+        let (tx, rx) = oneshot::channel();
+        let conn = self.clone();
+        tokio::spawn(async move {
+            if let Err(Ok(channel)) = tx.send(conn.handle.channel_open_session().await) {
+                let _ = channel.close().await;
+            }
+        });
+        match timeout(OPEN_TIMEOUT, rx).await {
+            Ok(Ok(Ok(channel))) => Opened::Channel(channel),
+            Ok(Ok(Err(russh::Error::ChannelOpenFailure(why)))) if !self.handle.is_closed() => {
+                Opened::Refused(why)
+            }
+            Ok(Ok(Err(e))) => Opened::Failed(e.to_string()),
+            Ok(Err(_)) | Err(_) => Opened::Failed("no answer from the server".into()),
         }
     }
 
@@ -145,25 +185,25 @@ impl SshConnection {
             ))
         };
         let slot = match timeout_at(deadline, self.slots.clone().acquire_owned()).await {
-            Ok(Ok(slot)) => slot,
+            Ok(Ok(permit)) => ChannelSlot {
+                conn: self.clone(),
+                _permit: permit,
+            },
             _ => return Err(busy("all SSH channels to this server were in use")),
         };
         let mut refused = 0;
         loop {
-            // In a task of its own: if this call is dropped while the server
-            // answers, the channel is closed instead of staying open.
-            let (tx, rx) = oneshot::channel();
-            let conn = self.clone();
-            tokio::spawn(async move {
-                if let Err(Ok(channel)) = tx.send(conn.handle.channel_open_session().await) {
-                    let _ = channel.close().await;
+            match self.request_channel().await {
+                Opened::Channel(channel) => return Ok((channel, slot)),
+                Opened::Refused(why) if self.stuck.load(Ordering::SeqCst) > 0 => {
+                    return Err(ExecError::NotSent(format!(
+                        "the server refused an SSH channel ({why:?}): commands that did not stop \
+                         still hold channels of this connection"
+                    )))
                 }
-            });
-            match timeout(OPEN_TIMEOUT, rx).await {
-                Ok(Ok(Ok(channel))) => return Ok((channel, slot)),
                 // The server has a lower limit than ours, or has not yet
                 // closed a finished channel. The connection itself is fine.
-                Ok(Ok(Err(russh::Error::ChannelOpenFailure(why)))) if !self.handle.is_closed() => {
+                Opened::Refused(why) => {
                     refused += 1;
                     // With no other channel of ours open, waiting frees none.
                     let alone = self.slots.available_permits() == MAX_CHANNELS - 1;
@@ -174,17 +214,80 @@ impl SshConnection {
                     }
                     tokio::time::sleep(REFUSED_RETRY).await;
                 }
-                Ok(Ok(Err(e))) => {
+                Opened::Failed(e) => {
                     return Err(ExecError::NotSent(format!("cannot open SSH channel: {e}")))
-                }
-                Ok(Err(_)) | Err(_) => {
-                    return Err(ExecError::NotSent(
-                        "cannot open SSH channel: no answer from the server".into(),
-                    ))
                 }
             }
         }
     }
+
+    /// Run a script of [`stop_script`]; true when no process of the group is
+    /// left. Its channel is free again in moments, for other stops.
+    async fn stop_step(self: &Arc<Self>, script: &str) -> Option<bool> {
+        let _turn = self.stopper.acquire().await.ok()?;
+        let mut channel = loop {
+            match self.request_channel().await {
+                Opened::Channel(channel) => break channel,
+                Opened::Refused(_) => tokio::time::sleep(REFUSED_RETRY).await,
+                Opened::Failed(_) => return None,
+            }
+        };
+        let mut out = Vec::new();
+        if channel.exec(true, script).await.is_ok() {
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                    ChannelMsg::Failure => break,
+                    _ => {}
+                }
+            }
+        }
+        let _ = channel.close().await;
+        Some(String::from_utf8_lossy(&out).contains("ssh-mcp-stopped"))
+    }
+
+    /// Send `SIGTERM` to the process group `pid` and wait a little; true when
+    /// no process of it is left. OpenSSH up to at least 9.6 (Ubuntu 24.04)
+    /// ignores SSH signals in a root login, so this does not use them.
+    async fn kill(self: &Arc<Self>, pid: u32) -> bool {
+        let run = async {
+            let mut gone = self.stop_step(&stop_script(pid, true)).await?;
+            let deadline = Instant::now() + STOP_GRACE;
+            while !gone && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                gone = self.stop_step(&stop_script(pid, false)).await?;
+            }
+            Some(gone)
+        };
+        timeout(STOP_LIMIT, run).await.ok().flatten() == Some(true)
+    }
+}
+
+/// Time for a stopped command to clean up before we stop waiting for it.
+const STOP_GRACE: Duration = Duration::from_secs(3);
+
+/// Limit for [`SshConnection::kill`], with the wait for its channel.
+const STOP_LIMIT: Duration = Duration::from_secs(15);
+
+/// Looks for processes of the group `pid`, zombies aside; with `kill` stops
+/// them first. The list is "state pgid"; minimal systems have no `ps`. One
+/// line without `!`, for csh.
+fn stop_script(pid: u32, kill: bool) -> String {
+    let kill = if kill {
+        format!(
+            "kill -TERM -{pid} 2>/dev/null || kill -TERM {pid} 2>/dev/null; \
+             sleep 0.1 2>/dev/null; "
+        )
+    } else {
+        String::new()
+    };
+    let script = format!(
+        "{kill}if [ -r /proc/self/stat ]; then cat /proc/[0-9]*/stat 2>/dev/null | \
+         sed \"s/^[0-9]* (.*) \\(.\\) [0-9]* \\([0-9]*\\) .*/\\1 \\2/\"; \
+         else ps -A -o stat= -o pgid=; fi | grep -q \"^ *[^Z ][^ ]*  *{pid} *$\" || \
+         kill -0 {pid} 2>/dev/null || echo ssh-mcp-stopped"
+    );
+    format!("sh -c {}", shell_quote(&script))
 }
 
 /// Whether a pooled connection is still usable.
@@ -382,6 +485,10 @@ pub enum ExecError {
     Failed(String),
 }
 
+/// The server answered "no" to the request to run a command, as some
+/// SFTP-only servers do. Nothing ran.
+pub const EXEC_REFUSED: &str = "the server refused to run a command";
+
 impl std::fmt::Display for ExecError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -468,43 +575,193 @@ impl Collected {
     }
 }
 
-/// A started command. Dropping it before [`Running::finish`] stops the
-/// command: that is how a timeout and a cancelled call end it. Its slot is
-/// free only when the server has closed the channel.
-struct Running(Option<(Channel<Msg>, ChannelSlot)>);
+/// The line that goes before every command (ADR 1.8): it prints the process
+/// ID of the login shell, which leads the process group of the command. The
+/// form with a separate `sh` works in csh and fish too.
+fn with_pid_line(mark: &str, command: &str) -> String {
+    format!("sh -c 'echo \"{mark} $PPID\" >&2'; {command}")
+}
+
+/// The command without the line of [`with_pid_line`].
+#[cfg(test)]
+pub(crate) fn without_pid_line(command: &str) -> &str {
+    command
+        .strip_prefix("sh -c 'echo \"ssh-mcp-")
+        .and_then(|c| c.split_once(" $PPID\" >&2'; "))
+        .map_or(command, |(_, c)| c)
+}
+
+/// Finds the line of [`with_pid_line`] in stderr and takes it out. Text of a
+/// login script may come before it.
+struct PidLine {
+    mark: String,
+    held: Vec<u8>,
+    done: bool,
+}
+
+impl PidLine {
+    fn new() -> Self {
+        Self {
+            // Random, so that nothing else can print it first.
+            mark: format!("ssh-mcp-{}", uuid::Uuid::new_v4().simple()),
+            held: Vec::new(),
+            done: false,
+        }
+    }
+
+    /// Take the next piece of stderr; what is not our line goes to `out`.
+    fn push(&mut self, data: &[u8], pid: &mut Option<u32>, out: &mut Collected) {
+        if self.done {
+            return out.push(data);
+        }
+        self.held.extend_from_slice(data);
+        let mark = self.mark.as_bytes();
+        if let Some(at) = self.held.windows(mark.len()).position(|w| w == mark) {
+            let rest = &self.held[at + mark.len()..];
+            if let Some(end) = rest.iter().position(|b| *b == b'\n') {
+                *pid = std::str::from_utf8(&rest[..end])
+                    .ok()
+                    .and_then(|p| p.trim().parse().ok())
+                    .filter(|p| *p > 1);
+                let after = at + mark.len() + end + 1;
+                self.held.drain(at..after);
+                self.end(out);
+            }
+        } else if self.held.len() > 64 * 1024 {
+            self.end(out);
+        }
+    }
+
+    /// Nothing more to look for: give back what was held.
+    fn end(&mut self, out: &mut Collected) {
+        self.done = true;
+        out.push(&std::mem::take(&mut self.held));
+    }
+}
+
+/// A started command with its channel.
+pub struct Remote {
+    pub channel: Channel<Msg>,
+    slot: ChannelSlot,
+    /// Leader of its process group, once it is known.
+    pid: Option<u32>,
+}
+
+impl Remote {
+    /// Stop the command with its child processes and close the channel. True
+    /// when they are known to have ended.
+    pub async fn stop(self) -> bool {
+        let Remote {
+            mut channel,
+            slot,
+            pid,
+        } = self;
+        let conn = &slot.conn;
+        // Not both: some programs take a second SIGTERM as an order to skip
+        // their cleanup.
+        if pid.is_none() {
+            let _ = channel.signal(Sig::TERM).await;
+        }
+        let _ = channel.eof().await;
+        let mut ended = false;
+        let stopped = {
+            let kill = async {
+                match pid {
+                    Some(pid) => conn.kill(pid).await,
+                    None => {
+                        tokio::time::sleep(STOP_GRACE).await;
+                        false
+                    }
+                }
+            };
+            tokio::pin!(kill);
+            loop {
+                // The output must be read: unread data of one channel stops
+                // the whole connection.
+                tokio::select! {
+                    done = &mut kill => break done,
+                    msg = channel.wait(), if !ended => {
+                        ended = msg.is_none();
+                        if ended && pid.is_none() {
+                            break true;
+                        }
+                    }
+                }
+            }
+        };
+        if !ended {
+            ended = timeout(Duration::from_secs(1), async {
+                while channel.wait().await.is_some() {}
+            })
+            .await
+            .is_ok();
+        }
+        if !ended {
+            conn.stuck.fetch_add(1, Ordering::SeqCst);
+        }
+        let _ = channel.close().await;
+        // An open channel means that some process still has the output open.
+        stopped && ended && !conn.handle.is_closed()
+    }
+
+    /// Start `bash`, which reads its commands from the channel.
+    pub async fn shell(conn: &Arc<SshConnection>, wait: Duration) -> Result<Self, ExecError> {
+        let (mut channel, slot) = conn.open_channel(wait).await?;
+        let mut line = PidLine::new();
+        channel
+            .exec(true, with_pid_line(&line.mark, "bash"))
+            .await
+            .map_err(|e| ExecError::NotSent(format!("cannot start bash: {e}")))?;
+        let (mut pid, mut noise) = (None, Collected::new(1000));
+        let ready = timeout(OPEN_TIMEOUT, async {
+            while !line.done {
+                match channel.wait().await {
+                    Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
+                        line.push(&data, &mut pid, &mut noise)
+                    }
+                    Some(ChannelMsg::Failure | ChannelMsg::Close) | None => return false,
+                    Some(_) => {}
+                }
+            }
+            true
+        })
+        .await;
+        if !matches!(ready, Ok(true)) {
+            line.end(&mut noise);
+            let _ = channel.close().await;
+            return Err(if conn.handle.is_closed() {
+                ExecError::NotSent("cannot start bash: the connection dropped".into())
+            } else {
+                ExecError::Failed(format!("cannot start bash: {}", noise.text()))
+            });
+        }
+        Ok(Self { channel, slot, pid })
+    }
+}
+
+/// A running command. Dropping it before [`Running::finish`] stops the
+/// command: that is how a cancelled call ends it.
+struct Running(Option<Remote>);
 
 impl Running {
-    fn channel(&mut self) -> &mut Channel<Msg> {
-        &mut self.0.as_mut().expect("the command is running").0
+    fn remote(&mut self) -> &mut Remote {
+        self.0.as_mut().expect("the command is running")
     }
 
     fn finish(&mut self) {
         self.0 = None;
     }
-}
 
-/// Time for a stopped command to clean up before its channel is closed.
-const STOP_GRACE: Duration = Duration::from_secs(5);
+    /// See [`Remote::stop`]. It goes on when the caller stops waiting.
+    fn stop(&mut self) -> Option<tokio::task::JoinHandle<bool>> {
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        self.0.take().map(|r| runtime.spawn(r.stop()))
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let Some((mut channel, slot)) = self.0.take() else {
-            return;
-        };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        runtime.spawn(async move {
-            // Best effort: old OpenSSH versions ignore signals without a PTY.
-            let _ = channel.signal(Sig::TERM).await;
-            let _ = channel.eof().await;
-            let _ = timeout(STOP_GRACE, async {
-                while channel.wait().await.is_some() {}
-            })
-            .await;
-            let _ = channel.close().await;
-            drop(slot);
-        });
+        self.stop();
     }
 }
 
@@ -530,8 +787,8 @@ fn signal_exit_code(signal: &Sig) -> i32 {
 /// Run a command on its own channel; returns (exit_code, stdout, stderr).
 ///
 /// `timeout_ms` limits first the wait for a free channel, then the command.
-/// On a timeout the command gets `SIGTERM` (see [`Running`]) and the error
-/// carries the output so far. `limit` is the size of each stream that is kept.
+/// On a timeout the command gets `SIGTERM` (see [`Remote::stop`]); the error
+/// says whether it ended and carries the output so far. `limit` is the size of each stream that is kept.
 ///
 /// A command ended by a signal has the exit code 128 + the signal's number.
 /// Exit code -1: the server closed the channel without a status.
@@ -546,13 +803,20 @@ pub async fn exec_command(
     limit: usize,
 ) -> Result<(i32, String, String), ExecError> {
     let time = Duration::from_millis(timeout_ms);
-    let mut running = Running(Some(conn.open_channel(time).await?));
+    let (channel, slot) = conn.open_channel(time).await?;
+    let mut running = Running(Some(Remote {
+        channel,
+        slot,
+        pid: None,
+    }));
+    let mut line = PidLine::new();
+    let command = with_pid_line(&line.mark, command);
     let deadline = Instant::now() + time;
     let (mut stdout, mut stderr) = (Collected::new(limit), Collected::new(limit));
     let mut status: Option<(i32, Option<Sig>)> = None;
 
     let run = async {
-        let channel = running.channel();
+        let Remote { channel, pid, .. } = running.remote();
         if let Err(e) = channel.exec(true, command).await {
             return Err(if closed_soon(&conn.handle).await {
                 ExecError::Lost(format!("connection dropped while sending the command: {e}"))
@@ -582,7 +846,11 @@ pub async fn exec_command(
             let Some(msg) = msg else { break };
             match msg {
                 ChannelMsg::Data { data } => stdout.push(&data),
-                ChannelMsg::ExtendedData { data, ext: 1 } => stderr.push(&data),
+                ChannelMsg::ExtendedData { data, ext: 1 } => line.push(&data, pid, &mut stderr),
+                ChannelMsg::Failure => {
+                    let _ = channel.close().await;
+                    return Ok(false);
+                }
                 ChannelMsg::ExitStatus { exit_status } => {
                     status = Some((exit_status as i32, None));
                 }
@@ -592,9 +860,10 @@ pub async fn exec_command(
                 _ => {}
             }
         }
-        Ok(())
+        Ok(true)
     };
     let ended = timeout_at(deadline, run).await;
+    line.end(&mut stderr);
 
     let partial = || {
         let (out, err) = (stdout.text(), stderr.text());
@@ -613,13 +882,33 @@ pub async fn exec_command(
             )))
         }
         Err(_) => {
+            let pid = running.remote().pid;
+            let stopped = match running.stop() {
+                Some(stopping) => stopping.await.unwrap_or(false),
+                None => false,
+            };
+            let state = match (stopped, pid) {
+                (true, _) => "it was stopped".to_string(),
+                (false, Some(pid)) => format!(
+                    "it was told to stop but MAY STILL BE RUNNING: look at process group {pid} \
+                     before you start it again"
+                ),
+                (false, None) => "it was told to stop but MAY STILL BE RUNNING: check before you \
+                                  start it again"
+                    .to_string(),
+            };
             return Err(ExecError::Failed(format!(
-                "command timed out after {timeout_ms} ms (remote command signaled to terminate; \
-                 run long operations with ssh_job_start){}",
+                "command timed out after {timeout_ms} ms; {state}. Run long operations with \
+                 ssh_job_start{}",
                 partial()
-            )))
+            )));
         }
-        Ok(result) => result?,
+        Ok(result) => {
+            if !result? {
+                running.finish();
+                return Err(ExecError::Failed(EXEC_REFUSED.into()));
+            }
+        }
     }
     running.finish();
 
@@ -657,7 +946,6 @@ pub async fn exec_command(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn output_keeps_split_characters_and_indentation() {
@@ -668,6 +956,27 @@ mod tests {
             c.push(&text.as_bytes()[cut..]);
             assert_eq!(c.text(), "  a: 1\nпривет", "{cut}");
         }
+    }
+
+    #[test]
+    fn the_pid_line_is_found_in_any_pieces_and_removed() {
+        let mark = PidLine::new().mark;
+        let whole = format!("motd\n{mark} 4711\nerr {mark} 1\n");
+        for cut in 0..whole.len() {
+            let (mut out, mut pid) = (Collected::new(1000), None);
+            let mut line = PidLine::new();
+            line.mark = mark.clone();
+            line.push(&whole.as_bytes()[..cut], &mut pid, &mut out);
+            line.push(&whole.as_bytes()[cut..], &mut pid, &mut out);
+            assert_eq!(pid, Some(4711), "{cut}");
+            assert_eq!(out.text(), format!("motd\nerr {mark} 1"), "{cut}");
+        }
+        let (mut out, mut pid) = (Collected::new(1000), None);
+        let mut line = PidLine::new();
+        line.push(b"no line", &mut pid, &mut out);
+        line.end(&mut out);
+        assert_eq!((pid, out.text().as_str()), (None, "no line"));
+        assert_eq!(without_pid_line(&with_pid_line(&mark, "a 'b'")), "a 'b'");
     }
 
     #[test]

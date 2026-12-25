@@ -36,8 +36,8 @@ fn session_err(id: &str, e: SessionError) -> ErrorData {
             invalid_err(format!("session '{id}' is broken after a timeout; {AGAIN}"))
         }
         SessionError::TimedOut(ms) => internal_err(format!(
-            "command timed out after {ms} ms; session '{id}' is broken and the command may still \
-             be running on the server. Check it, then {AGAIN}"
+            "command timed out after {ms} ms; session '{id}' is broken. The command was told to \
+             stop but may still be running on the server. Check it, then {AGAIN}"
         )),
         SessionError::Lost => internal_err(format!(
             "session '{id}' ended during the command (connection dropped or session closed). \
@@ -115,11 +115,8 @@ impl SshMcpServer {
         Parameters(p): Parameters<SessionStartParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let env = self.env_prefix(&p.server).await?;
-        let (server, channel, slot) = self.shell(&p.server).await?;
-        let id = self
-            .sessions
-            .open(&server, channel, slot)
-            .map_err(invalid_err)?;
+        let (server, shell) = self.shell(&p.server).await?;
+        let id = self.sessions.open(&server, shell).map_err(invalid_err)?;
         // A first command proves that bash runs and applies cwd.
         let first = match p.cwd {
             Some(_) => plan_session_start(&p).command,

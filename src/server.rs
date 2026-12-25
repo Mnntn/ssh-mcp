@@ -23,7 +23,7 @@ use crate::policy::{self, Decision, Plan, Settings};
 use crate::session::Sessions;
 use crate::ssh_config::{self, Credentials, HostDefaults};
 use crate::state::{
-    client_config, exec_command, ChannelSlot, ConnectionPool, ExecError, SshConnection,
+    client_config, exec_command, ChannelSlot, ConnectionPool, ExecError, Remote, SshConnection,
     VpsClientHandler, OUTPUT_LIMIT, PARTIAL_OUTPUT,
 };
 use crate::tunnel::Tunnels;
@@ -459,18 +459,17 @@ impl SshMcpServer {
     /// Start `bash` without a PTY on a new channel of `server`'s connection,
     /// for a persistent session. Returns the server's pool key with it. Same
     /// connect and retry rules as [`Self::sftp`].
-    pub(crate) async fn shell(
-        &self,
-        server: &str,
-    ) -> Result<(String, russh::Channel<russh::client::Msg>, ChannelSlot), ErrorData> {
+    pub(crate) async fn shell(&self, server: &str) -> Result<(String, Remote), ErrorData> {
         let target = self.resolve(server).await?;
         let key = target_key(&target);
         let mut retried = false;
         loop {
             let conn = self.checked_connection(&target).await?;
-            match open_shell(&conn).await {
-                Ok((channel, slot)) => return Ok((key.to_string(), channel, slot)),
-                Err(ExecError::Busy(e)) => return Err(internal_err(format!("{key}: {e}"))),
+            match Remote::shell(&conn, CHANNEL_WAIT).await {
+                Ok(shell) => return Ok((key.to_string(), shell)),
+                Err(ExecError::Busy(e) | ExecError::Failed(e)) => {
+                    return Err(internal_err(format!("{key}: {e}")))
+                }
                 Err(e) => {
                     self.pool.evict(key, &conn).await;
                     if retried || matches!(target, Resolved::Adhoc(_)) {
@@ -718,7 +717,7 @@ impl SshMcpServer {
                     biased;
                     _ = cancelled(cancel, peer) => Err(internal_err(
                         "cancelled by the client; a command that was already running was told \
-                         to stop",
+                         to stop. Check that it ended before you start it again",
                     )),
                     r = run => r,
                 };
@@ -906,18 +905,6 @@ pub(crate) async fn connect_raw(
 /// over a minute.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// A channel running `bash`, which reads its commands from the channel.
-async fn open_shell(
-    conn: &Arc<SshConnection>,
-) -> Result<(russh::Channel<russh::client::Msg>, ChannelSlot), ExecError> {
-    let (channel, slot) = conn.open_channel(CHANNEL_WAIT).await?;
-    channel
-        .exec(true, "bash")
-        .await
-        .map_err(|e| ExecError::NotSent(format!("cannot start bash: {e}")))?;
-    Ok((channel, slot))
-}
-
 /// How long SFTP and new sessions wait for a free channel.
 const CHANNEL_WAIT: Duration = Duration::from_secs(60);
 
@@ -1039,6 +1026,7 @@ pub(crate) mod tests {
         /// the channel, instead of echoing it (see [`start_shell_server`]).
         pub(crate) run: bool,
         /// Session channels one connection may have open; 0: no limit.
+        /// As in sshd, a channel counts until its command has ended.
         pub(crate) max_channels: Arc<AtomicUsize>,
     }
 
@@ -1046,9 +1034,10 @@ pub(crate) mod tests {
         c: Counters,
         /// stdin of the system `bash` behind each shell-session channel.
         shells: std::collections::HashMap<ChannelId, tokio::process::ChildStdin>,
-        /// Process groups of the running commands.
-        pids: std::collections::HashMap<ChannelId, u32>,
-        open: usize,
+        /// Channels whose command frees their place when it ends.
+        ran: std::collections::HashSet<ChannelId>,
+        /// Channels that count for `max_channels`.
+        open: Arc<AtomicUsize>,
     }
 
     impl russh::server::Handler for TestHandler {
@@ -1072,26 +1061,14 @@ pub(crate) mod tests {
             _session: &mut Session,
         ) -> Result<bool, Self::Error> {
             let max = self.c.max_channels.load(Ordering::SeqCst);
-            if max > 0 && self.open >= max {
+            if max > 0 && self.open.load(Ordering::SeqCst) >= max {
                 return Ok(false);
             }
-            self.open += 1;
+            self.open.fetch_add(1, Ordering::SeqCst);
             Ok(true)
         }
 
-        #[cfg(unix)]
-        async fn signal(
-            &mut self,
-            channel: ChannelId,
-            _signal: russh::Sig,
-            _session: &mut Session,
-        ) -> Result<(), Self::Error> {
-            if let Some(pid) = self.pids.get(&channel) {
-                // SAFETY: a plain system call.
-                unsafe { libc::kill(-(*pid as i32), libc::SIGTERM) };
-            }
-            Ok(())
-        }
+        // No `signal`: sshd ignores signals too in a root login on Ubuntu.
 
         /// Echoes the command back, except `drop`, which closes the whole
         /// connection while the command "runs".
@@ -1101,13 +1078,22 @@ pub(crate) mod tests {
             data: &[u8],
             session: &mut Session,
         ) -> Result<(), Self::Error> {
-            self.c.execs.fetch_add(1, Ordering::SeqCst);
+            let whole = String::from_utf8_lossy(data).to_string();
+            let data = crate::state::without_pid_line(&whole).as_bytes();
+            // Requests that stop a command do not count.
+            if data.len() < whole.len() {
+                self.c.execs.fetch_add(1, Ordering::SeqCst);
+            }
+            if data == b"refuse" {
+                // Like some SFTP-only servers: the channel stays open.
+                session.channel_failure(channel)?;
+                return Ok(());
+            }
             session.channel_success(channel)?;
             if data == b"bash" || self.c.run {
-                let command = (data != b"bash").then(|| String::from_utf8_lossy(data).to_string());
-                let (stdin, pid) = spawn_bash(channel, session.handle(), command);
-                self.pids.insert(channel, pid);
+                let stdin = spawn_bash(channel, session.handle(), whole, self.open.clone());
                 self.shells.insert(channel, stdin);
+                self.ran.insert(channel);
                 return Ok(());
             }
             if data == b"drop" {
@@ -1150,23 +1136,23 @@ pub(crate) mod tests {
             _session: &mut Session,
         ) -> Result<(), Self::Error> {
             self.shells.remove(&channel);
-            self.open -= 1;
+            if !self.ran.remove(&channel) {
+                self.open.fetch_sub(1, Ordering::SeqCst);
+            }
             Ok(())
         }
     }
 
-    /// The system `bash`, wired to one channel of the test server; with
-    /// `command`, `bash -c <command>`.
+    /// `bash -c <command>`, wired to one channel of the test server.
     fn spawn_bash(
         id: ChannelId,
         handle: russh::server::Handle,
-        command: Option<String>,
-    ) -> (tokio::process::ChildStdin, u32) {
+        command: String,
+        open: Arc<AtomicUsize>,
+    ) -> tokio::process::ChildStdin {
         use std::process::Stdio;
         let mut cmd = tokio::process::Command::new("bash");
-        if let Some(c) = command {
-            cmd.arg("-c").arg(c);
-        }
+        cmd.arg("-c").arg(command);
         #[cfg(unix)]
         cmd.process_group(0);
         let mut child = cmd
@@ -1175,7 +1161,7 @@ pub(crate) mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let (stdin, pid) = (child.stdin.take().unwrap(), child.id().unwrap());
+        let stdin = child.stdin.take().unwrap();
         let mut out = child.stdout.take().unwrap();
         let mut err = child.stderr.take().unwrap();
         tokio::spawn(async move {
@@ -1195,7 +1181,9 @@ pub(crate) mod tests {
                     },
                 }
             }
-            match child.wait().await.ok().and_then(|s| s.code()) {
+            let status = child.wait().await;
+            open.fetch_sub(1, Ordering::SeqCst);
+            match status.ok().and_then(|s| s.code()) {
                 Some(code) => {
                     let _ = handle.exit_status_request(id, code as u32).await;
                 }
@@ -1209,7 +1197,7 @@ pub(crate) mod tests {
             let _ = handle.eof(id).await;
             let _ = handle.close(id).await;
         });
-        (stdin, pid)
+        stdin
     }
 
     /// Seed of the host key of [`start_server`].
@@ -1288,8 +1276,8 @@ pub(crate) mod tests {
                 let handler = TestHandler {
                     c: counters.clone(),
                     shells: Default::default(),
-                    pids: Default::default(),
-                    open: 0,
+                    ran: Default::default(),
+                    open: Default::default(),
                 };
                 if let Ok(running) =
                     russh::server::run_stream(config.clone(), stream, handler).await
@@ -1485,6 +1473,83 @@ pub(crate) mod tests {
         assert_eq!(out, "  a: 1\n  b: 2");
         let (_, out, _) = run("head -c 3000000 /dev/zero | tr '\\0' x").await.unwrap();
         assert!(out.len() < OUTPUT_LIMIT + 500 && out.contains("of 3000000 bytes left out"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    fn runs(pid: &str) -> bool {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        !state.is_empty() && !state.starts_with('Z')
+    }
+
+    /// The test server ignores SSH signals, like sshd in a root login.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_timeout_or_a_cancel_stops_the_command_and_its_children() {
+        let (port, c) = start_shell_server().await;
+        let (mcp, dir) = owner("itest-stop", port);
+        c.max_channels.store(10, Ordering::SeqCst);
+        let pid = |name: &str| {
+            let text = std::fs::read_to_string(dir.join(name)).unwrap();
+            text.trim().to_string()
+        };
+        let child =
+            |name: &str| format!("sleep 60 & echo $! >'{}'; wait", dir.join(name).display());
+
+        let e = mcp.exec("itest-stop", &child("a"), 500).await.unwrap_err();
+        assert!(e.message.contains("it was stopped"), "{e}");
+        assert!(!e.message.contains("ssh-mcp-"), "{e}");
+        assert!(!runs(&pid("a")));
+
+        // Every channel is in use: the one that stops commands is still free.
+        let names: Vec<String> = (0..9).map(|i| format!("b{i}")).collect();
+        let calls: Vec<_> = names
+            .iter()
+            .map(|n| start_exec(&mcp, "itest-stop", child(n), 30_000))
+            .collect();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(names.iter().all(|n| runs(&pid(n))));
+        calls.iter().for_each(|c| c.abort());
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !names.iter().any(|n| runs(&pid(n))) {
+                break;
+            }
+        }
+        assert!(!names.iter().any(|n| runs(&pid(n))));
+        mcp.exec("itest-stop", "true", 5_000).await.unwrap();
+        assert_eq!(c.conns.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Commands that ignore SIGTERM keep their channels on the server.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn commands_that_do_not_stop_do_not_block_the_server() {
+        let (port, c) = start_shell_server().await;
+        let (mcp, dir) = owner("itest-stuck", port);
+        c.max_channels.store(3, Ordering::SeqCst);
+        let calls: Vec<_> = (0..2)
+            .map(|_| {
+                let cmd = "trap '' TERM; sleep 25".to_string();
+                start_exec(&mcp, "itest-stuck", cmd, 300)
+            })
+            .collect();
+        for call in calls {
+            let e = call.await.unwrap().unwrap_err();
+            assert!(e.message.contains("MAY STILL BE RUNNING"), "{e}");
+        }
+        let long = start_exec(&mcp, "itest-stuck", "sleep 2; echo ok".into(), 9_000);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (_, out, _) = mcp.exec("itest-stuck", "echo in", 5_000).await.unwrap();
+        assert_eq!(out, "in");
+        assert_eq!(c.conns.load(Ordering::SeqCst), 2);
+        // The command on the replaced connection goes on.
+        assert_eq!(long.await.unwrap().unwrap().1, "ok");
         std::fs::remove_dir_all(dir).ok();
     }
 
