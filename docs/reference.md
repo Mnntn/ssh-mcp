@@ -4,7 +4,7 @@
 
 ## Tools
 
-- **SSH:** `ssh_list_servers`, `ssh_connect`, `ssh_exec`, `ssh_upload_file`, `ssh_download_file`,
+- **SSH:** `ssh_list_servers`, `ssh_connect`, `ssh_exec`, `ssh_upload_file`, `ssh_download_file`, `ssh_write_file`,
   `ssh_list_files`, `ssh_sync`, `ssh_disconnect`, `ssh_execute_group`, `ssh_host_key`
 - **Server administration:** `vps_system_stats`, `vps_logs`, `vps_process`,
   `vps_file_read`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`,
@@ -157,6 +157,21 @@ authentication 60.
 - A cancelled call also stops its command, and breaks its session. A client
   that only disconnects does not stop it.
 - Stdin is empty.
+
+## Files
+
+`ssh_write_file` writes text to a file on the server; `permissions`, `backup`
+and `sudo` are optional. `ssh_upload_file` and `ssh_download_file` take a local
+path that is absolute or starts with `~/`.
+
+- The data is staged next to the target, its size is checked, then it is moved
+  into place. A dropped connection leaves the old file as it was.
+- An existing file keeps its mode and owner, and a symlink stays a symlink.
+  When the login user does not own the file, it is rewritten in place instead,
+  which is not atomic.
+- The account needs a POSIX `sh`. Uploads to an SFTP-only account go straight
+  into the target file.
+- The audit log gets the path and size, not the content.
 
 ## Tunnels and sync
 

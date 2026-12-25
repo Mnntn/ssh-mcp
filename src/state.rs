@@ -6,6 +6,7 @@ use std::{
 
 use russh::client::{Handle, Msg};
 use russh::{Channel, ChannelMsg, Sig};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, timeout_at, Duration, Instant};
 
@@ -561,14 +562,25 @@ pub async fn exec_command(
             });
         }
         // Standard input, then EOF, so a command that reads it does not hang.
-        // The command was sent, so a failure here is never retried.
-        if let Some(input) = input {
-            if let Err(e) = channel.data(input).await {
-                return Err(ExecError::Failed(format!("cannot send stdin: {e}")));
+        // It goes out while the output is read: a command may end without
+        // reading all of it, and the exit code tells what happened.
+        let mut stdin = channel.make_writer();
+        let send = async move {
+            if stdin.write_all(input.unwrap_or_default()).await.is_ok() {
+                let _ = stdin.shutdown().await;
             }
-        }
-        let _ = channel.eof().await;
-        while let Some(msg) = channel.wait().await {
+        };
+        tokio::pin!(send);
+        let mut sent = false;
+        loop {
+            let msg = tokio::select! {
+                _ = &mut send, if !sent => {
+                    sent = true;
+                    continue;
+                }
+                msg = channel.wait() => msg,
+            };
+            let Some(msg) = msg else { break };
             match msg {
                 ChannelMsg::Data { data } => stdout.push(&data),
                 ChannelMsg::ExtendedData { data, ext: 1 } => stderr.push(&data),

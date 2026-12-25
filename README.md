@@ -106,6 +106,7 @@ These rules help prevent mistakes. An agent with local shell access may be able 
 | --- | --- |
 | Check services, containers and logs | `vps_health_check`, `vps_docker`, `vps_logs` |
 | Keep a working directory between commands | `ssh_session_start`, `ssh_session_send` |
+| Write text to a server file | `ssh_write_file` |
 | Transfer files or preview a sync | `ssh_upload_file`, `ssh_download_file`, `ssh_sync` |
 | Forward a port or open a SOCKS5 proxy | `ssh_tunnel_create`, `ssh_tunnel_close` |
 | Inspect PostgreSQL on a host or in Kubernetes | `db_list`, `db_query`, `db_dump` |

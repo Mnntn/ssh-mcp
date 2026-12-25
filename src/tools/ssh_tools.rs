@@ -14,10 +14,12 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::inventory::{self, HostKeyMode, LoadState, Server, ADHOC_PREFIX};
-use crate::policy::{shell_quote, Class, Plan};
+use crate::policy::{self, shell_quote, Class, Plan};
+use crate::put::{remote_path, Outcome, Put};
 use crate::server::{log_in, open_session, Endpoint, SshMcpServer};
 use crate::ssh_config::{self, Credentials};
 use crate::state::{SlotStatus, SshConnection};
+use crate::tools::local_path;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -81,10 +83,31 @@ pub(crate) struct SshUploadParams {
     /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
     #[serde(alias = "connectionId")]
     pub(crate) server: String,
-    /// Local file path to upload
+    /// Local file to upload: an absolute path or ~/
     local_path: String,
     /// Destination path on the remote server
     remote_path: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SshWriteParams {
+    /// Server name from ssh_list_servers (inventory server or ~/.ssh/config
+    /// alias), or an adhoc- ID from ssh_connect. Connects on first use.
+    #[serde(alias = "connectionId")]
+    pub(crate) server: String,
+    /// File on the server. Its directory must exist.
+    path: String,
+    /// The whole new content, as it should be in the file
+    content: String,
+    /// Permission bits, e.g. "600". Default: those of the existing file
+    permissions: Option<String>,
+    /// Copy the existing file to <path>.bak-<id> first (default: false)
+    #[serde(default)]
+    backup: bool,
+    /// Write with sudo (default: false)
+    #[serde(default)]
+    sudo: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -96,7 +119,7 @@ pub(crate) struct SshDownloadParams {
     pub(crate) server: String,
     /// Source path on the remote server
     remote_path: String,
-    /// Local destination path
+    /// Local destination: an absolute path or ~/
     local_path: String,
 }
 
@@ -367,56 +390,84 @@ impl SshMcpServer {
         ))]))
     }
 
-    #[tool(description = "Upload a local file to the remote server via SFTP.")]
+    #[tool(
+        description = "Upload a local file to the remote server. localPath is absolute or ~/. The file appears complete or not at all; an existing file keeps its mode and owner."
+    )]
     async fn ssh_upload_file(
         &self,
         Parameters(params): Parameters<SshUploadParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let local_data = tokio::fs::read(&params.local_path)
+        let local = local_path(&params.local_path).map_err(invalid_err)?;
+        let data = tokio::fs::read(&local)
             .await
             .map_err(|e| internal_err(format!("Cannot read '{}': {}", params.local_path, e)))?;
-
-        let sftp = self.sftp(&params.server).await?;
-
-        let mut remote_file = sftp.create(&params.remote_path).await.map_err(|e| {
-            internal_err(format!(
-                "Cannot create remote '{}': {}",
-                params.remote_path, e
-            ))
-        })?;
-
-        remote_file
-            .write_all(&local_data)
-            .await
-            .map_err(|e| internal_err(format!("Write failed: {e}")))?;
-        remote_file
-            .shutdown()
-            .await
-            .map_err(|e| internal_err(format!("Flush failed: {e}")))?;
-
-        Ok(CallToolResult::success(vec![Content::text(format!(
-            "Uploaded '{}' ({} bytes) → '{}'",
-            params.local_path,
-            local_data.len(),
-            params.remote_path
+        let put = Put {
+            path: &params.remote_path,
+            ..Put::default()
+        };
+        let notes = match self.put(&params.server, &put, &data).await? {
+            Outcome::Done(notes) => notes,
+            Outcome::NoShell(why) => {
+                tracing::info!(server = %params.server, why, "no shell; uploading over SFTP");
+                self.sftp_put(&params.server, &params.remote_path, &data)
+                    .await?;
+                "written directly over SFTP".into()
+            }
+        };
+        Ok(CallToolResult::success(vec![Content::text(with_notes(
+            format!(
+                "Uploaded '{}' ({} bytes) → '{}'",
+                params.local_path,
+                data.len(),
+                params.remote_path
+            ),
+            &notes,
         ))]))
     }
 
     #[tool(
-        description = "Download a file from the remote server via SFTP. Creates local parent directories as needed."
+        description = "Write text to a file on the server, without a local file or a heredoc. Replaces the whole file; it appears complete or not at all. An existing file keeps its mode and owner. The content is not logged. backup=true keeps a copy of the previous file and returns its path."
+    )]
+    async fn ssh_write_file(
+        &self,
+        Parameters(params): Parameters<SshWriteParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        plan_write(&params).map_err(invalid_err)?;
+        let put = Put {
+            path: &params.path,
+            mode: params.permissions.as_deref(),
+            backup: params.backup,
+            sudo: params.sudo,
+        };
+        let data = params.content.as_bytes();
+        match self.put(&params.server, &put, data).await? {
+            Outcome::Done(notes) => Ok(CallToolResult::success(vec![Content::text(with_notes(
+                format!("Wrote {} bytes to '{}'", data.len(), params.path),
+                &notes,
+            ))])),
+            Outcome::NoShell(why) => Err(internal_err(why)),
+        }
+    }
+
+    #[tool(
+        description = "Download a file from the remote server via SFTP. localPath is absolute or ~/. Creates local parent directories as needed."
     )]
     async fn ssh_download_file(
         &self,
         Parameters(params): Parameters<SshDownloadParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        let local = local_path(&params.local_path).map_err(invalid_err)?;
         let sftp = self.sftp(&params.server).await?;
 
-        let mut remote_file = sftp.open(&params.remote_path).await.map_err(|e| {
-            internal_err(format!(
-                "Cannot open remote '{}': {}",
-                params.remote_path, e
-            ))
-        })?;
+        let mut remote_file = sftp
+            .open(remote_path(&params.remote_path))
+            .await
+            .map_err(|e| {
+                internal_err(format!(
+                    "Cannot open remote '{}': {}",
+                    params.remote_path, e
+                ))
+            })?;
 
         let mut buf = Vec::new();
         remote_file
@@ -424,15 +475,7 @@ impl SshMcpServer {
             .await
             .map_err(|e| internal_err(format!("Read failed: {e}")))?;
 
-        if let Some(parent) = Path::new(&params.local_path).parent() {
-            if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|e| internal_err(format!("Cannot create local dir: {e}")))?;
-            }
-        }
-
-        tokio::fs::write(&params.local_path, &buf)
+        write_local(&local, &buf)
             .await
             .map_err(|e| internal_err(format!("Cannot write '{}': {}", params.local_path, e)))?;
 
@@ -454,7 +497,7 @@ impl SshMcpServer {
         let sftp = self.sftp(&params.server).await?;
 
         let entries = sftp
-            .read_dir(&params.remote_path)
+            .read_dir(remote_path(&params.remote_path))
             .await
             .map_err(|e| internal_err(format!("Cannot list '{}': {}", params.remote_path, e)))?;
 
@@ -492,6 +535,60 @@ impl SshMcpServer {
     }
 }
 
+fn with_notes(mut text: String, notes: &str) -> String {
+    if !notes.is_empty() {
+        text.push('\n');
+        text.push_str(notes);
+    }
+    text
+}
+
+/// Replace a local file: write next to it, then rename. Follows a symlink and
+/// keeps the permissions of an existing file. Creates parent directories.
+async fn write_local(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let path = &tokio::fs::canonicalize(path)
+        .await
+        .unwrap_or_else(|_| path.to_path_buf());
+    let old = tokio::fs::metadata(path).await.ok();
+    // A device or a pipe is written to, not replaced.
+    if old.as_ref().is_some_and(|m| !m.is_file()) {
+        return tokio::fs::write(path, data).await;
+    }
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let staged = path.with_file_name(format!(".ssh-mcp-{}", uuid::Uuid::new_v4().simple()));
+    let result = async {
+        tokio::fs::write(&staged, data).await?;
+        if let Some(old) = old {
+            tokio::fs::set_permissions(&staged, old.permissions()).await?;
+        }
+        tokio::fs::rename(&staged, path).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&staged).await;
+    }
+    result
+}
+
+impl SshMcpServer {
+    /// Write a file straight over SFTP, for accounts without a shell.
+    async fn sftp_put(&self, server: &str, path: &str, data: &[u8]) -> Result<(), ErrorData> {
+        let sftp = self.sftp(server).await?;
+        let mut file = sftp
+            .create(remote_path(path))
+            .await
+            .map_err(|e| internal_err(format!("Cannot create remote '{path}': {e}")))?;
+        file.write_all(data)
+            .await
+            .map_err(|e| internal_err(format!("Write failed: {e}")))?;
+        file.shutdown()
+            .await
+            .map_err(|e| internal_err(format!("Flush failed: {e}")))
+    }
+}
+
 // ── plans (ADR 2.1) ─────────────────────────────────────────────────────────
 
 pub(crate) fn plan_exec(p: &SshExecParams) -> Plan {
@@ -502,20 +599,46 @@ pub(crate) fn plan_exec(p: &SshExecParams) -> Plan {
     Plan::new(Class::C, None, cmd)
 }
 
-pub(crate) fn plan_upload(p: &SshUploadParams) -> Plan {
-    Plan::new(
+/// A remote path for [`SshMcpServer::put`]: not empty, not a directory.
+fn check_file_path(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.ends_with('/') || path == "~" || path.contains('\0') {
+        return Err(format!("the remote path {path:?} must name a file"));
+    }
+    Ok(())
+}
+
+pub(crate) fn plan_upload(p: &SshUploadParams) -> Result<Plan, String> {
+    local_path(&p.local_path)?;
+    check_file_path(&p.remote_path)?;
+    Ok(Plan::new(
         Class::W,
         None,
         format!("sftp put {}", shell_quote(&p.remote_path)),
-    )
+    ))
 }
 
-pub(crate) fn plan_download(p: &SshDownloadParams) -> Plan {
-    Plan::new(
+pub(crate) fn plan_download(p: &SshDownloadParams) -> Result<Plan, String> {
+    local_path(&p.local_path)?;
+    Ok(Plan::new(
         Class::R,
         None,
         format!("sftp get {}", shell_quote(&p.remote_path)),
-    )
+    ))
+}
+
+/// The plan names the file and the size, not the content.
+pub(crate) fn plan_write(p: &SshWriteParams) -> Result<Plan, String> {
+    check_file_path(&p.path)?;
+    let mut command = format!("write {} ({} bytes", shell_quote(&p.path), p.content.len());
+    if let Some(mode) = &p.permissions {
+        policy::check_permissions(mode)?;
+        command.push_str(&format!(", chmod {mode}"));
+    }
+    if p.sudo {
+        command.push_str(", sudo");
+    }
+    command.push(')');
+    Ok(Plan::new(Class::W, None, command))
 }
 
 pub(crate) fn plan_list(p: &SshListParams) -> Plan {
@@ -543,6 +666,56 @@ mod tests {
         let p: SshExecParams =
             serde_json::from_value(json!({"server": "s", "command": "ls", "cwd": "/a'b"})).unwrap();
         assert_eq!(plan_exec(&p).command, r"cd '/a'\''b' && ls");
+    }
+
+    #[test]
+    fn a_relative_local_path_is_refused() {
+        let args = |v: Value| v.as_object().unwrap().clone();
+        for tool in ["ssh_upload_file", "ssh_download_file"] {
+            let plan = |local: &str| {
+                let a = args(json!({"server": "s", "localPath": local, "remotePath": "/x"}));
+                crate::tools::plan_call(tool, &a, &LoadState::Missing)
+            };
+            assert!(plan("~/x").is_ok() && plan("/tmp/x").is_ok());
+            let e = plan("got.txt").unwrap_err();
+            assert!(e.contains("absolute"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_plan_of_a_write_has_no_content() {
+        let p: SshWriteParams = serde_json::from_value(json!({
+            "server": "s", "path": "/etc/app.env", "content": "KEY=hunter2", "permissions": "600"
+        }))
+        .unwrap();
+        let plan = plan_write(&p).unwrap();
+        assert_eq!(plan.command, "write '/etc/app.env' (11 bytes, chmod 600)");
+        assert_eq!(plan.class, Class::W);
+        for (path, mode) in [("/etc/", "600"), ("", "600"), ("/x", "600; id")] {
+            let p: SshWriteParams = serde_json::from_value(json!({
+                "server": "s", "path": path, "content": "", "permissions": mode
+            }))
+            .unwrap();
+            assert!(plan_write(&p).is_err(), "{path} {mode}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_replaces_the_local_file_and_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("smt-{}", uuid::Uuid::new_v4().simple()));
+        let file = dir.join("new/dir/f");
+        write_local(&file, b"one").await.unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        write_local(&link, b"two").await.unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"two");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     use std::sync::atomic::Ordering;
