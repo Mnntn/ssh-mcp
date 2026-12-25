@@ -201,22 +201,30 @@ impl SshConnection {
                 "{why}: commands that did not stop still hold channels of this connection"
             ))
         };
-        let replace = self.replaceable && self.stuck.load(Ordering::SeqCst) > 0;
-        if replace && self.slots.available_permits() == 0 {
-            return Err(stuck("no SSH channel is free"));
-        }
-        let slot = match timeout_at(deadline, self.slots.clone().acquire_owned()).await {
-            Ok(Ok(permit)) => ChannelSlot {
-                conn: self.clone(),
-                permit,
-            },
-            _ => return Err(busy("all SSH channels to this server were in use")),
+        let replace = || self.replaceable && self.stuck.load(Ordering::SeqCst) > 0;
+        let permit = self.slots.clone().acquire_owned();
+        tokio::pin!(permit);
+        let permit = loop {
+            let look = (Instant::now() + REFUSED_RETRY).min(deadline);
+            match timeout_at(look, &mut permit).await {
+                Ok(Ok(permit)) => break permit,
+                // Channels of stuck commands do not come back.
+                _ if replace() => return Err(stuck("no SSH channel is free")),
+                _ if Instant::now() >= deadline => {
+                    return Err(busy("all SSH channels to this server were in use"))
+                }
+                _ => {}
+            }
+        };
+        let slot = ChannelSlot {
+            conn: self.clone(),
+            permit,
         };
         let mut refused = 0;
         loop {
             match self.request_channel().await {
                 Opened::Channel(channel) => return Ok((channel, slot)),
-                Opened::Refused(why) if replace => {
+                Opened::Refused(why) if replace() => {
                     return Err(stuck(&format!(
                         "the server refused an SSH channel ({why:?})"
                     )))
@@ -355,16 +363,19 @@ impl Pid {
         });
         let kill = if kill {
             "for g in $(groups | sort -u); do \
-             kill -TERM -$g 2>/dev/null && echo ssh-mcp-told; done; \
+             [ $g -gt 1 ] && kill -TERM -$g 2>/dev/null && echo ssh-mcp-told; done; \
              sleep 0.1 2>/dev/null; "
         } else {
             ""
         };
+        // Any user can name a process ") S 1 1 <pid> ". So only numbers may
+        // follow, and more of them than a name can hold (15 bytes).
+        let rest = r"[-0-9 ]\{40,\}$";
         let script = format!(
             "{same}groups() {{ if [ -r /proc/self/stat ]; then \
              cat /proc/[0-9]*/stat 2>/dev/null | sed -n \
-             -e \"s/^[0-9]* (.*) [^Z] [0-9]* \\([0-9]*\\) {pid} .*/\\1/p\" \
-             -e \"s/^[0-9]* (.*) [^Z] [0-9]* {pid} .*/{pid}/p\"; \
+             -e \"s/^.*) [^Z] [0-9]* \\([0-9]*\\) {pid} {rest}/\\1/p\" \
+             -e \"s/^.*) [^Z] [0-9]* {pid} {rest}/{pid}/p\"; \
              else ps -A -o stat= -o pgid= | \
              sed -n \"s/^ *[^Z ][^ ]*  *{pid} *$/{pid}/p\"; fi; }}; {kill}\
              if [ -z \"$(groups)\" ] && {{ kill -0 {pid} 2>/dev/null && exit; \
@@ -1107,6 +1118,45 @@ mod tests {
             without_pid_line(&with_pid_line(&mark, "a 'b'\nc")),
             "a 'b'\nc"
         );
+    }
+
+    /// Any user of the server can choose the names of their processes.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_name_cannot_direct_a_stop() {
+        let stat = |pid: u32, name: &str, state: &str, group: u32, session: u32| {
+            let rest = "0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987 123456 78 18446744073709551615";
+            format!("{pid} ({name}) {state} 1 {group} {session} {rest} 1 1 0 0 0 0\n")
+        };
+        let lines = [
+            stat(4711, "bash", "S", 4711, 4711),
+            stat(4712, "a) b (c", "S", 4712, 4711),
+            stat(4713, "dead", "Z", 4713, 4711),
+            stat(5000, ") S 1 1 4711 ", "S", 5000, 5000),
+            stat(5001, ") S 1 77 4711 ", "S", 5001, 5001),
+            stat(5002, "x\n9 (y) S 1 88 4711 ", "S", 5002, 5002),
+            stat(5003, ") S  4711 ", "S", 5003, 5003),
+        ];
+        let file = std::env::temp_dir().join(format!("smt-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&file, lines.concat()).unwrap();
+        let pid = Pid {
+            pid: 4711,
+            start: None,
+        };
+        let script = pid
+            .script(true)
+            .replace("/proc/[0-9]*/stat", &file.display().to_string())
+            .replace("[ -r /proc/self/stat ]", "true")
+            .replace("kill -TERM -$g", "echo group $g");
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        let groups: Vec<_> = out.lines().filter(|l| l.starts_with("group")).collect();
+        assert_eq!(groups, ["group 4711", "group 4712"], "{out}");
+        std::fs::remove_file(&file).ok();
     }
 
     #[test]

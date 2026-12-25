@@ -58,10 +58,15 @@ fn script(p: &Put, size: usize, id: &str) -> String {
     let numeric = p
         .mode
         .filter(|m| m.starts_with(|c: char| c.is_ascii_digit()));
+    // Without a mode it is made as any other file, so the default ACL of its
+    // directory counts too.
     let (new_mode, old_mode) = match (numeric, p.mode) {
-        (Some(m), _) => (m.to_string(), m.to_string()),
-        (None, Some(m)) => (format!("=rw,{m}"), format!("$(mode \"$d\"),{m}")),
-        (None, None) => ("=rw".into(), "$(mode \"$d\")".into()),
+        (Some(m), _) => (format!("chmod {m} \"$t\""), m.to_string()),
+        (None, Some(m)) => (
+            format!("chmod =rw,{m} \"$t\""),
+            format!("$(mode \"$d\"),{m}"),
+        ),
+        (None, None) => (":".into(), "$(mode \"$d\")".into()),
     };
     let backup = if p.backup {
         format!("  cp -p -- \"$d\" \"$d.bak-{id}\"\n  echo \"backup: $d.bak-{id}\"\n")
@@ -92,7 +97,7 @@ mode() {{
 ids() {{ ls -ldn -- "$1" | {{ read -r _ _ u g _; echo "$u:$g"; }}; }}
 trap 'rm -f -- "$t"' EXIT
 trap 'exit 143' HUP INT TERM
-if [ -z "$place" ] && ! (umask 077; : > "$t") 2>/dev/null; then
+if [ -z "$place" ] && ! ([ -z "${{old}}{mode}" ] || umask 077; : > "$t") 2>/dev/null; then
   if [ -z "$old" ]; then echo "cannot create a file in $dir" >&2; exit 1; fi
   place=1
 fi
@@ -110,7 +115,7 @@ if [ -n "$old" ]; then :
   fi
 fi
 if [ -z "$place" ]; then
-  if [ -n "$old" ]; then chmod "{old_mode}" "$t"; else chmod {new_mode} "$t"; fi
+  if [ -n "$old" ]; then chmod "{old_mode}" "$t"; else {new_mode}; fi
   mv -f -- "$t" "$d"
   exit
 fi
@@ -127,6 +132,7 @@ else
 fi
 "#,
         path = shell_quote(remote_path(p.path)),
+        mode = p.mode.unwrap_or_default(),
         // Only the owner may change the mode: refuse before anything is written.
         not_owner = if p.mode.is_some() {
             "    echo \"another user owns $d: cannot set permissions, nothing was changed\" >&2; exit 1\n"

@@ -171,7 +171,9 @@ authentication 60.
   was stopped" only when none is left. Otherwise, after 3 seconds, it says "MAY
   STILL BE RUNNING" with the session number for `ps -s`. A process that left
   the session (`setsid`, a systemd service) goes on. On a server without
-  `/proc` (macOS, BSD) only the process group of the shell is checked. The `ssh_exec` error includes the
+  `/proc` (macOS, BSD) only the process group of the shell is checked. Dropbear
+  gives commands no session, so there ssh-mcp cannot stop them; the error says
+  so. The `ssh_exec` error includes the
   output so far; the audit log does not.
 - To find the processes, ssh-mcp puts one line before each command, which
   prints the process ID of the shell, and takes its output out of stderr. So
@@ -213,7 +215,8 @@ path that is absolute or starts with `~/`.
   into place. A dropped connection leaves the old file as it was.
 - An existing file keeps its mode, owner and group, and a symlink stays a
   symlink. The file gets a new inode, so a hard link or a container that mounts
-  this single file keeps the old content.
+  this single file keeps the old content. A rewrite in place can clear the
+  setuid and setgid bits.
   When the owner, group or ACL cannot be kept, the file is rewritten in place
   instead, which is not atomic. If that fails, the error names a file on the
   server with the whole new content.
