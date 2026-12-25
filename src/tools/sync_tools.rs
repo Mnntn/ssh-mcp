@@ -19,6 +19,7 @@ use serde_json::{json, Map, Value};
 use crate::inventory::{self, Resolved, Server};
 use crate::policy::{shell_quote, Class, Plan};
 use crate::server::{note_exit, Endpoint, SshMcpServer};
+use crate::tools::local_path;
 
 const DEFAULT_TIMEOUT_MS: u64 = 300_000;
 /// How much of rsync's output goes back to the model (the end of it).
@@ -96,12 +97,7 @@ fn paths(p: &SshSyncParams) -> Result<Paths<'_>, String> {
         },
         _ => return Err("one of source and destination must be local:, the other remote:".into()),
     };
-    // The owner process has its own working directory, so a relative local
-    // path would point somewhere the agent does not expect.
-    // `has_root`, not `is_absolute`: on Windows `/cygdrive/c/x` has no drive.
-    if !(paths.local == "~" || paths.local.starts_with("~/") || Path::new(paths.local).has_root()) {
-        return Err("the local path must be absolute or start with ~/".into());
-    }
+    local_path(paths.local)?;
     Ok(paths)
 }
 

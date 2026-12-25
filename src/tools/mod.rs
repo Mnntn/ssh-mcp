@@ -25,6 +25,20 @@ pub(crate) struct Planned {
     pub plan: Plan,
 }
 
+/// A path on this machine, absolute or `~/`. The owner process has its own
+/// working directory, so a relative path would point somewhere the agent does
+/// not expect.
+pub(crate) fn local_path(path: &str) -> Result<std::path::PathBuf, String> {
+    // `has_root`, not `is_absolute`: on Windows `/cygdrive/c/x` has no drive.
+    if path == "~" || path.starts_with("~/") || std::path::Path::new(path).has_root() {
+        Ok(crate::inventory::expand_home(path))
+    } else {
+        Err(format!(
+            "the local path {path:?} must be absolute or start with ~/"
+        ))
+    }
+}
+
 fn parse<T: DeserializeOwned>(args: &Map<String, Value>) -> Result<T, String> {
     serde_json::from_value(Value::Object(args.clone()))
         .map_err(|e| format!("invalid arguments: {e}"))
@@ -94,8 +108,9 @@ pub(crate) fn plan_call(
         "ssh_exec" => remote!(SshExecParams, ok(plan_exec)),
         // No single server: the tool checks each member of the group.
         "ssh_execute_group" => local("ssh_execute_group"),
-        "ssh_upload_file" => remote!(SshUploadParams, ok(plan_upload)),
-        "ssh_download_file" => remote!(SshDownloadParams, ok(plan_download)),
+        "ssh_upload_file" => remote!(SshUploadParams, plan_upload),
+        "ssh_download_file" => remote!(SshDownloadParams, plan_download),
+        "ssh_write_file" => remote!(SshWriteParams, plan_write),
         "ssh_list_files" => remote!(SshListParams, ok(plan_list)),
         "ssh_sync" => remote!(SshSyncParams, plan_sync),
         "vps_system_stats" => remote!(SystemStatsParams, ok(plan_system_stats)),

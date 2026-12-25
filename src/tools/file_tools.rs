@@ -230,8 +230,16 @@ pub(crate) fn plan_cron(p: &CronParams) -> Result<Plan, String> {
     let user_flag = match (&p.user, p.sudo) {
         (Some(u), true) => format!("sudo crontab -u {u} "),
         (Some(u), false) => format!("crontab -u {u} "),
-        _ => "crontab ".to_string(),
+        (None, true) => "sudo crontab ".to_string(),
+        (None, false) => "crontab ".to_string(),
     };
+    // The current table in `$c`. Only a user without one starts from nothing:
+    // after any other failure a write would erase the table.
+    let read = format!(
+        "c=$({user_flag}-l 2>/dev/null) || {{ e=$(LC_ALL=C {user_flag}-l 2>&1 >/dev/null); \
+         case \"$e\" in *'no crontab'*) c= ;; \
+         *) echo \"cannot read the crontab, nothing changed: $e\" >&2; exit 1 ;; esac; }}; "
+    );
     let action = p.action.as_str();
     let (class, cmd) = match action {
         "list" => (
@@ -242,11 +250,13 @@ pub(crate) fn plan_cron(p: &CronParams) -> Result<Plan, String> {
             let entry = p
                 .entry
                 .as_deref()
+                .filter(|e| !e.trim().is_empty())
                 .ok_or("'entry' required for add action")?;
             (
                 Class::W,
                 format!(
-                    "({user_flag}-l 2>/dev/null; echo {}) | {user_flag}-",
+                    "{read}{{ [ -z \"$c\" ] || printf '%s\\n' \"$c\"; printf '%s\\n' {}; }} \
+                     | {user_flag}-",
                     shell_quote(entry)
                 ),
             )
@@ -255,12 +265,20 @@ pub(crate) fn plan_cron(p: &CronParams) -> Result<Plan, String> {
             let pattern = p
                 .pattern
                 .as_deref()
-                .ok_or("'pattern' required for remove action")?;
+                .filter(|p| !p.trim().is_empty())
+                .ok_or("'pattern' required for remove action; an empty one matches every line")?;
+            // grep takes each line as a pattern of its own, empty ones too.
+            if pattern.contains(['\n', '\r']) {
+                return Err("'pattern' must be one line".into());
+            }
+            let pattern = shell_quote(pattern);
             (
                 Class::W,
                 format!(
-                    "{user_flag}-l 2>/dev/null | grep -vF {} | {user_flag}-",
-                    shell_quote(pattern)
+                    "{read}n=$(printf '%s\\n' \"$c\" | grep -cF -- {pattern}); \
+                     if [ \"$n\" = 0 ]; then echo 'no line matches, nothing changed' >&2; exit 1; fi; \
+                     printf '%s\\n' \"$c\" | grep -vF -- {pattern} | {user_flag}- \
+                     && echo \"removed lines: $n\""
                 ),
             )
         }
@@ -316,6 +334,53 @@ mod tests {
 
     fn cron(v: serde_json::Value) -> CronParams {
         serde_json::from_value(v).unwrap()
+    }
+
+    /// Runs the generated commands against a fake `crontab`.
+    #[cfg(unix)]
+    #[test]
+    fn cron_changes_only_what_was_asked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("smt-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bin, table) = (dir.join("crontab"), dir.join("table"));
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\ncd \"${0%/*}\"\n\
+             if [ \"$1\" = -l ]; then\n\
+             if [ -e broken ]; then echo 'disk error' >&2; exit 1; fi\n\
+             if [ -e table ]; then cat table; else echo 'no crontab for x' >&2; exit 1; fi\n\
+             else cat > table; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+        let run = |v: serde_json::Value| {
+            let cmd = plan_cron(&cron(v)).unwrap().command;
+            let mut sh = std::process::Command::new("sh");
+            let out = sh.arg("-c").arg(cmd).env("PATH", &path).output().unwrap();
+            out.status.success()
+        };
+        let add = |e: &str| run(json!({"server": "s", "action": "add", "entry": e}));
+        let remove = |p: &str| run(json!({"server": "s", "action": "remove", "pattern": p}));
+        let now = || std::fs::read_to_string(&table).unwrap();
+
+        assert!(add("* * * * * a \\n %"));
+        assert!(add("* * * * * -b"));
+        assert_eq!(now(), "* * * * * a \\n %\n* * * * * -b\n");
+        assert!(!remove("absent"));
+        std::fs::write(dir.join("broken"), "").unwrap();
+        assert!(!add("* * * * * c") && !remove("-b"));
+        assert_eq!(now(), "* * * * * a \\n %\n* * * * * -b\n");
+        std::fs::remove_file(dir.join("broken")).unwrap();
+        assert!(remove("-b"));
+        assert_eq!(now(), "* * * * * a \\n %\n");
+        std::fs::remove_dir_all(&dir).ok();
+
+        for bad in ["", "  ", "a\n"] {
+            let p = cron(json!({"server": "s", "action": "remove", "pattern": bad}));
+            assert!(plan_cron(&p).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

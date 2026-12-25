@@ -650,6 +650,10 @@ impl SshMcpServer {
                 for k in ["server", "connectionId", "command"] {
                     o.remove(k);
                 }
+                // The text of `ssh_write_file`; the plan has its size.
+                if o.contains_key("content") {
+                    o.insert("content".into(), json!("(not logged)"));
+                }
             }
             let client = peer.peer_info().map(|i| i.client_info.name.clone());
             let mut record = json!({
@@ -977,7 +981,7 @@ impl ServerHandler for SshMcpServer {
              the connection opens on first use, no ssh_connect needed. \
              ssh_connect is only for one-off hosts that are not configured; it returns an adhoc- ID. \
              Tools: ssh_exec (exit codes), ssh_execute_group (one command on an inventory group), \
-             ssh_upload_file/ssh_download_file/ssh_list_files (SFTP), ssh_sync (rsync), \
+             ssh_upload_file/ssh_download_file/ssh_list_files, ssh_write_file (text to a file), ssh_sync (rsync), \
              vps_system_stats, vps_logs, vps_process, vps_file_read, vps_file_ops, vps_cron, vps_docker, \
              ubuntu_service_control, vps_health_check (one-call structured health battery). \
              ssh_session_start/send/list/close keep a bash session with its cwd and variables. \

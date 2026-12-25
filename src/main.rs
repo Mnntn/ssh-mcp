@@ -10,6 +10,7 @@ mod confirm;
 mod inventory;
 mod known_hosts;
 mod policy;
+mod put;
 mod server;
 mod session;
 mod ssh_config;

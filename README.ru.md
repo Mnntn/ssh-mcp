@@ -106,6 +106,7 @@ claude mcp add ssh-mcp --scope user -- "$PWD/target/release/ssh-mcp"
 | --- | --- |
 | Проверить службы, контейнеры и логи | `vps_health_check`, `vps_docker`, `vps_logs` |
 | Сохранить рабочий каталог между командами | `ssh_session_start`, `ssh_session_send` |
+| Записать текст в файл на сервере | `ssh_write_file` |
 | Передать файлы или проверить план синхронизации | `ssh_upload_file`, `ssh_download_file`, `ssh_sync` |
 | Пробросить порт или открыть SOCKS5-прокси | `ssh_tunnel_create`, `ssh_tunnel_close` |
 | Работать с PostgreSQL на сервере или в Kubernetes | `db_list`, `db_query`, `db_dump` |

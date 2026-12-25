@@ -39,7 +39,8 @@ ssh_exec         { server, command, cwd?, timeout? } -> exit_code / stdout / std
 |------|------|
 | Any systemd unit (status/start/stop/enable/logs) | `ubuntu_service_control` |
 | Docker ps/start/stop/restart/logs/exec/pull/inspect | `vps_docker` |
-| Upload / download / list files over SFTP | `ssh_upload_file`, `ssh_download_file`, `ssh_list_files` |
+| Write text to a file (config, script, .env) | `ssh_write_file` |
+| Upload / download / list files | `ssh_upload_file`, `ssh_download_file`, `ssh_list_files` |
 
 Package updates, firewall rules, web-server and database changes have no dedicated
 tool: use `ssh_exec` with the safe form of the command, and back up first.

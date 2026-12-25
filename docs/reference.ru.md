@@ -117,6 +117,15 @@ host_key = "accept-new"
 
 Ответ — JSON с итогом и результатом по каждому серверу: `allowed` (`exit_code`, `stdout`, `stderr`, а при сбое `error`), `denied` (`reason`) или `skipped`.
 
+## Файлы
+
+`ssh_write_file` записывает текст в файл на сервере. Параметры `permissions`, `backup` и `sudo` необязательны. `ssh_upload_file` и `ssh_download_file` принимают только абсолютный локальный путь или путь от `~/`.
+
+- Данные сначала пишутся во временный файл рядом с целью. ssh-mcp проверяет размер и переименовывает файл. Если связь оборвалась, старый файл не меняется.
+- Существующий файл сохраняет права и владельца, символическая ссылка остаётся ссылкой. Если файл принадлежит другому пользователю, ssh-mcp переписывает его на месте. Такая запись не атомарна.
+- Учётной записи нужен `sh`. Если у неё есть только SFTP, `ssh_upload_file` пишет прямо в целевой файл.
+- В журнал аудита попадают путь и размер, но не содержимое.
+
 ## Туннели
 
 | Инструмент | Что делает |
@@ -238,7 +247,7 @@ __SSH_MCP_SQL__
 Классы вызовов:
 
 - **R** — чтение: `db_list`, `db_query`, `vps_system_stats`, `vps_logs`, `vps_file_read`, `ssh_download_file`, `ssh_list_files`, `ssh_sync` с сервера или с `dryRun`, `vps_health_check`, а также действия чтения у `vps_process`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`, `ssh_session_start` (`cwd` проверяется как `cd '<путь>'`).
-- **W** — запись, команду строит ssh-mcp: `db_dump`, `ssh_upload_file` (проверяется как `sftp put '<путь>'`), `ssh_sync` на сервер, `vps_process kill`, `vps_file_ops` кроме `find`, `vps_cron add|remove`, `vps_docker start|stop|restart|pull`, `ubuntu_service_control start|stop|restart|reload|enable|disable`, `ssh_tunnel_create` (раздел «Туннели»).
+- **W** — запись, команду строит ssh-mcp: `db_dump`, `ssh_upload_file` (проверяется как `sftp put '<путь>'`), `ssh_write_file` (проверяется как `write '<путь>' (<N> bytes, …)`), `ssh_sync` на сервер, `vps_process kill`, `vps_file_ops` кроме `find`, `vps_cron add|remove`, `vps_docker start|stop|restart|pull`, `ubuntu_service_control start|stop|restart|reload|enable|disable`, `ssh_tunnel_create` (раздел «Туннели»).
 - **C** — команда агента: `ssh_exec`, `ssh_execute_group` (на каждом сервере), `vps_docker exec`, `ssh_session_send`.
 - **L** — локальные: `ssh_list_servers`, `ssh_connect`, `ssh_disconnect`, `ssh_tunnel_list`, `ssh_tunnel_close`, `ssh_host_key`, `ssh_session_list`, `ssh_session_close`. Политика их не проверяет, кроме `ssh_host_key accept|remove`: в `readonly` отказ, в `restricted` вопрос всегда, в `unrestricted` вопрос, если `confirm = "writes"`.
 
