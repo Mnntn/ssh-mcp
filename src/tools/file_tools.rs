@@ -1,3 +1,4 @@
+use crate::inventory::Resolved;
 use crate::policy::{self, shell_quote, Class, Plan};
 use crate::server::SshMcpServer;
 use rmcp::{
@@ -7,6 +8,8 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 fn internal_err(msg: impl ToString) -> ErrorData {
     ErrorData::internal_error(msg.to_string(), None)
@@ -14,6 +17,14 @@ fn internal_err(msg: impl ToString) -> ErrorData {
 
 fn invalid_err(msg: impl ToString) -> ErrorData {
     ErrorData::invalid_params(msg.to_string(), None)
+}
+
+/// The lock of [`SshMcpServer::vps_cron`] for one login.
+fn cron_lock(login: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(Default::default);
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.entry(login.to_string()).or_default().clone()
 }
 
 // ── param structs ─────────────────────────────────────────────────────────────
@@ -146,6 +157,17 @@ impl SshMcpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let cmd = plan_cron(&params).map_err(invalid_err)?.command;
 
+        // A change reads the table and writes it back: one at a time per
+        // server, or parallel calls lose each other's lines.
+        let lock = cron_lock(&match self.resolve(&params.server).await? {
+            // Two names may lead to one account.
+            Resolved::Named(s) => {
+                let ep = self.endpoint(&s).await;
+                format!("{:?}@{}:{}", ep.user, ep.host, ep.port)
+            }
+            Resolved::Adhoc(id) => id,
+        });
+        let _turn = lock.lock().await;
         let (exit_code, stdout, stderr) = self.exec(&params.server, &cmd, 15_000).await?;
 
         Ok(CallToolResult::success(vec![Content::text(format!(
@@ -234,10 +256,11 @@ pub(crate) fn plan_cron(p: &CronParams) -> Result<Plan, String> {
         (None, false) => "crontab ".to_string(),
     };
     // The current table in `$c`. Only a user without one starts from nothing:
-    // after any other failure a write would erase the table.
+    // after any other failure a write would erase the table. BusyBox says
+    // "can't open 'root': No such file or directory".
     let read = format!(
         "c=$({user_flag}-l 2>/dev/null) || {{ e=$(LC_ALL=C {user_flag}-l 2>&1 >/dev/null); \
-         case \"$e\" in *'no crontab'*) c= ;; \
+         case \"$e\" in *'no crontab'*|*'No such file'*) c= ;; \
          *) echo \"cannot read the crontab, nothing changed: $e\" >&2; exit 1 ;; esac; }}; "
     );
     let action = p.action.as_str();
@@ -381,6 +404,44 @@ mod tests {
             let p = cron(json!({"server": "s", "action": "remove", "pattern": bad}));
             assert!(plan_cron(&p).is_err(), "{bad:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parallel_cron_changes_do_not_lose_lines() {
+        use crate::server::tests::{owner, prepend_path, start_shell_server};
+        use std::os::unix::fs::PermissionsExt;
+        let (port, _) = start_shell_server().await;
+        let (mcp, dir) = owner("itest-cron", port);
+        let bin = dir.join("crontab");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\ncd \"${0%/*}\"\nif [ \"$1\" = -l ]; then\n\
+             if [ -e table ]; then cat table; else echo 'no crontab for x' >&2; exit 1; fi\n\
+             else sleep 0.1; cat > new; mv new table; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sudo = dir.join("sudo");
+        std::fs::write(&sudo, "#!/bin/sh\nexec \"${0%/*}/$1\" \"$2\"\n").unwrap();
+        std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        prepend_path(&[&dir]);
+        let calls: Vec<_> = (0..6)
+            .map(|i| {
+                let mcp = mcp.clone();
+                let p = cron(json!({
+                    "server": "itest-cron", "action": "add", "sudo": true,
+                    "entry": format!("{i} * * * * x")
+                }));
+                tokio::spawn(async move { mcp.vps_cron(Parameters(p)).await.unwrap() })
+            })
+            .collect();
+        for call in calls {
+            call.await.unwrap();
+        }
+        let table = std::fs::read_to_string(dir.join("table")).unwrap();
+        assert_eq!(table.lines().count(), 6, "{table}");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

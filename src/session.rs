@@ -15,16 +15,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use russh::client::Msg;
-use russh::{Channel, ChannelMsg, Sig};
+use russh::{Channel, ChannelMsg};
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::policy::shell_quote;
-use crate::state::{ChannelSlot, Collected, OUTPUT_LIMIT};
+use crate::state::{Collected, Remote, OUTPUT_LIMIT};
 
-/// Half of the connection's channels ([`crate::state::MAX_CHANNELS`]); the
-/// rest stays for `ssh_exec` and SFTP.
-const MAX_PER_SERVER: usize = crate::state::MAX_CHANNELS / 2;
+/// The rest of the connection's channels ([`crate::state::MAX_CHANNELS`])
+/// stays for `ssh_exec` and SFTP.
+const MAX_PER_SERVER: usize = 5;
 
 /// What one command produced.
 pub(crate) struct Output {
@@ -86,12 +86,7 @@ impl Sessions {
 
     /// Register a channel that already runs `bash`. The id is
     /// `<server>/<uuid>`, so the policy knows the server from the id alone.
-    pub(crate) fn open(
-        &self,
-        server: &str,
-        channel: Channel<Msg>,
-        slot: ChannelSlot,
-    ) -> Result<String, String> {
+    pub(crate) fn open(&self, server: &str, shell: Remote) -> Result<String, String> {
         let id = format!("{server}/{}", uuid::Uuid::new_v4().simple());
         let (jobs, jobs_rx) = mpsc::channel(8);
         let (close, closed) = oneshot::channel();
@@ -99,10 +94,7 @@ impl Sessions {
             let mut map = self.map();
             let open = map.values().filter(|e| e.server == server && !e.broken);
             if open.count() >= MAX_PER_SERVER {
-                tokio::spawn(async move {
-                    let _ = channel.close().await;
-                    drop(slot);
-                });
+                tokio::spawn(shell.stop());
                 return Err(format!(
                     "{server}: {MAX_PER_SERVER} sessions are already open; \
                      close one with ssh_session_close"
@@ -121,11 +113,7 @@ impl Sessions {
                 },
             );
         }
-        let session = run(self.clone(), id.clone(), channel, jobs_rx, closed);
-        tokio::spawn(async move {
-            session.await;
-            drop(slot);
-        });
+        tokio::spawn(run(self.clone(), id.clone(), shell, jobs_rx, closed));
         Ok(id)
     }
 
@@ -203,27 +191,29 @@ impl Sessions {
 enum End {
     /// The channel is already finished.
     Gone,
-    /// The shell may still run something: signal it.
+    /// The shell may still run something: stop it.
     Kill,
 }
 
 async fn run(
     sessions: Sessions,
     id: String,
-    mut channel: Channel<Msg>,
+    mut shell: Remote,
     mut jobs: mpsc::Receiver<Job>,
     mut closed: oneshot::Receiver<()>,
 ) {
     let end = tokio::select! {
         _ = &mut closed => End::Kill,
-        end = serve(&sessions, &id, &mut channel, &mut jobs) => end,
+        end = serve(&sessions, &id, &mut shell.channel, &mut jobs) => end,
     };
-    // Best effort: OpenSSH may ignore a signal on a channel without a PTY.
-    if matches!(end, End::Kill) {
-        let _ = channel.signal(Sig::TERM).await;
+    match end {
+        End::Kill => {
+            shell.stop().await;
+        }
+        End::Gone => {
+            let _ = shell.channel.close().await;
+        }
     }
-    let _ = channel.eof().await;
-    let _ = channel.close().await;
 }
 
 /// Run queued commands until the shell or the connection ends. The registry is

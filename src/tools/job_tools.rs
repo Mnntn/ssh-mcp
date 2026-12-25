@@ -156,7 +156,8 @@ state() {
 }
 "#;
 
-/// Runs in the job's own session with the job directory as `$1`. The traps
+/// Runs in the job's own session with the job directory as `$1` and the
+/// login's umask as `$2`: the command must not get the one of our files. The traps
 /// let it record the exit code after a cancel; unlike ignored signals they
 /// are not inherited by the command.
 const RUNNER: &str = r#"
@@ -164,7 +165,7 @@ trap : HUP INT TERM
 { cat /proc/sys/kernel/random/boot_id; cut -d" " -f22 "/proc/$$/stat"; } >"$1/ident" 2>/dev/null
 date +%s >"$1/started"
 echo $$ >"$1/pid.new"; mv "$1/pid.new" "$1/pid"
-"${SHELL:-/bin/sh}" "$1/cmd" & c=$!
+(umask "$2"; exec "${SHELL:-/bin/sh}" "$1/cmd") & c=$!
 while :; do wait "$c"; r=$?; kill -0 "$c" 2>/dev/null || break; done
 date +%s >"$1/finished"
 echo "$r" >"$1/exit.new"; mv "$1/exit.new" "$1/exit"
@@ -185,10 +186,12 @@ fn sh(script: &str) -> String {
     format!("sh -c {}", shell_quote(&format!("{COMMON}{script}")))
 }
 
-/// Reads the command from stdin. Also removes jobs that ended over a week ago.
-fn start_script(id: &str, name: &str) -> String {
+/// Reads the command from stdin, `size` bytes: a dropped connection must not
+/// start a part of it. Also removes jobs that ended over a week ago.
+fn start_script(id: &str, name: &str, size: usize) -> String {
     sh(&format!(
         r#"
+mask=$(umask)
 umask 077
 mkdir -p "$jobs" || exit 1
 find "$jobs" -mindepth 1 -maxdepth 1 -type d -mtime +7 2>/dev/null | while read -r old; do
@@ -196,10 +199,13 @@ find "$jobs" -mindepth 1 -maxdepth 1 -type d -mtime +7 2>/dev/null | while read 
 done
 j="$jobs/{id}"
 mkdir "$j" && cat >"$j/cmd" && printf '%s\n' {name} >"$j/server" || exit 1
+if [ "$(wc -c <"$j/cmd")" -ne {size} ]; then
+  echo "the command arrived incomplete, nothing was started" >&2; rm -rf -- "$j"; exit 1
+fi
 if command -v setsid >/dev/null 2>&1; then
-  setsid sh -c {runner} ssh-mcp-job "$j" </dev/null >"$j/log" 2>&1 &
+  setsid sh -c {runner} ssh-mcp-job "$j" "$mask" </dev/null >"$j/log" 2>&1 &
 elif command -v perl >/dev/null 2>&1; then
-  perl -e 'use POSIX; setsid(); exec @ARGV' sh -c {runner} ssh-mcp-job "$j" </dev/null >"$j/log" 2>&1 &
+  perl -e 'use POSIX; setsid(); exec @ARGV' sh -c {runner} ssh-mcp-job "$j" "$mask" </dev/null >"$j/log" 2>&1 &
 else
   echo "the server has neither setsid nor perl, one is needed to start a job" >&2; rm -rf -- "$j"; exit 1
 fi
@@ -285,7 +291,7 @@ cd "$jobs" || exit 1
 for j in $(ls -t); do
   [ -e "$j/cmd" ] || continue
   a=$(cat "$j/started" 2>/dev/null || date +%s); b=$(cat "$j/finished" 2>/dev/null || date +%s)
-  echo "$j|$(state "$j")|$((b-a)) s|$(head -n 1 "$j/cmd" | cut -c 1-120)"
+  printf '%s\n' "$j|$(state "$j")|$((b-a)) s|$(head -n 1 "$j/cmd" | cut -c 1-120)"
 done
 "#;
 
@@ -330,14 +336,14 @@ impl SshMcpServer {
         &self,
         Parameters(p): Parameters<JobStartParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let command = plan_job_start(&p).map_err(invalid_err)?.command;
+        let command = plan_job_start(&p).map_err(invalid_err)?.command + "\n";
         let id = &uuid::Uuid::new_v4().simple().to_string()[..12];
         let name = self.job_owner(&p.server).await?;
         let out = self
             .job_script(
                 &p.server,
-                &start_script(id, &name),
-                Some(format!("{command}\n").as_bytes()),
+                &start_script(id, &name, command.len()),
+                Some(command.as_bytes()),
                 30_000,
             )
             .await?;
@@ -423,6 +429,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_part_of_a_command_is_not_started() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let dir = std::env::temp_dir().join(format!("smt-{}", uuid::Uuid::new_v4().simple()));
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(start_script("0123456789ab", "s", 100))
+            .env("XDG_STATE_HOME", &dir)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ran = dir.join("ran");
+        let part = format!("touch '{}'", ran.display());
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(part.as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("incomplete"));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!ran.exists());
+        assert!(!dir.join("ssh-mcp/jobs/0123456789ab").exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     fn text(r: CallToolResult) -> String {
         r.content[0].as_text().unwrap().text.clone()
     }
@@ -481,6 +514,14 @@ mod tests {
             "{out}"
         );
 
+        // The command has the umask of the login, not the one of our files.
+        let id_mask = start("umask".into()).await;
+        let out = status(&id_mask, 10).await;
+        let login = mcp.exec("itest-job", "umask", 5_000).await.unwrap().1;
+        let mask = out.split("last lines:\n").nth(1).unwrap().lines().next();
+        let octal = |s: &str| u32::from_str_radix(s, 8).unwrap();
+        assert_eq!(octal(mask.unwrap()), octal(&login), "{out}");
+
         // Cancel reaches the children, and one that ignores SIGTERM is killed.
         let (soft, hard) = (dir.join("soft"), dir.join("hard"));
         for (mark, trap, end) in [(&soft, "", "143"), (&hard, "trap '' TERM;", "137")] {
@@ -518,7 +559,7 @@ mod tests {
 
         let p = serde_json::from_value(json!({"server": "itest-job"})).unwrap();
         let list = text(mcp.ssh_job_list(Parameters(p)).await.unwrap());
-        assert_eq!(list.lines().count(), 4, "{list}");
+        assert_eq!(list.lines().count(), 5, "{list}");
         assert!(list.contains(&format!("{id}|exited 7|")), "{list}");
         assert!(!list.contains("XDG_STATE_HOME"), "{list}");
         tokio::time::sleep(Duration::from_secs(5)).await;

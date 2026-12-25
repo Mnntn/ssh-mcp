@@ -364,7 +364,7 @@ impl SshMcpServer {
         self.pool
             .insert(
                 conn_id.clone(),
-                SshConnection::new(session, host.clone(), port, username.clone()),
+                SshConnection::new(session, host.clone(), port, username.clone(), false),
             )
             .await;
 
@@ -606,6 +606,10 @@ fn check_file_path(path: &str) -> Result<(), String> {
     if path.is_empty() || path.ends_with('/') || path == "~" || path.contains('\0') {
         return Err(format!("the remote path {path:?} must name a file"));
     }
+    // An allow pattern for `/srv/app/` must not let `/srv/app/../../etc` in.
+    if path.split('/').any(|part| part == "..") {
+        return Err(format!("write the remote path {path:?} without '..'"));
+    }
     Ok(())
 }
 
@@ -693,7 +697,12 @@ mod tests {
         let plan = plan_write(&p).unwrap();
         assert_eq!(plan.command, "write '/etc/app.env' (11 bytes, chmod 600)");
         assert_eq!(plan.class, Class::W);
-        for (path, mode) in [("/etc/", "600"), ("", "600"), ("/x", "600; id")] {
+        for (path, mode) in [
+            ("/etc/", "600"),
+            ("", "600"),
+            ("/srv/../etc/x", "600"),
+            ("/x", "600; id"),
+        ] {
             let p: SshWriteParams = serde_json::from_value(json!({
                 "server": "s", "path": path, "content": "", "permissions": mode
             }))
