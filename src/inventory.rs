@@ -497,6 +497,19 @@ fn parse_server(
         if !name_ok.is_match(key) {
             return Err(fail(format!("env: invalid variable name {key:?}")));
         }
+        // bash refuses to set these, and the command would run without them.
+        if [
+            "UID",
+            "EUID",
+            "PPID",
+            "BASHOPTS",
+            "SHELLOPTS",
+            "BASH_VERSINFO",
+        ]
+        .contains(&key.as_str())
+        {
+            return Err(fail(format!("env.{key}: the shell does not let it be set")));
+        }
         if value.chars().any(char::is_control) {
             return Err(fail(format!("env.{key}: control character in the value")));
         }
@@ -1205,7 +1218,7 @@ allow_patterns = ['(']
             prefix,
             r#"export A="one"; export B="$HOME/x:${A} \"q\" \`id\` \$(id) \$5 \\"; "#
         );
-        for bad in ["'A B' = 'x'", "A = \"x\\ny\"", "A = 1"] {
+        for bad in ["'A B' = 'x'", "UID = '0'", "A = \"x\\ny\"", "A = 1"] {
             let text = format!("[servers.a]\nhost = \"h\"\n[servers.a.env]\n{bad}\n");
             assert!(parse(&text, &p()).unwrap().servers["a"].is_err(), "{bad}");
         }

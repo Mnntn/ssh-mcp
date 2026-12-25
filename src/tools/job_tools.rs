@@ -168,8 +168,14 @@ echo $$ >"$1/pid.new"; mv "$1/pid.new" "$1/pid"
 while :; do wait "$c"; r=$?; kill -0 "$c" 2>/dev/null || break; done
 date +%s >"$1/finished"
 echo "$r" >"$1/exit.new"; mv "$1/exit.new" "$1/exit"
-# Children the command left have another parent now; `ps` itself has us.
-while { ps -A -o pid= -o ppid= -o pgid= || ps -o pid,ppid,pgid; } >"$1/ps" 2>/dev/null
+# "pid ppid pgid" of every process. Minimal Linux systems have no `ps`.
+list() {
+  if [ -r /proc/self/stat ]; then
+    cat /proc/[0-9]*/stat | sed "s/^\([0-9]*\) .*) . \([0-9]*\) \([0-9]*\) .*/\1 \2 \3/"
+  else ps -A -o pid= -o ppid= -o pgid=; fi
+}
+# Children the command left have another parent now; the tools here have us.
+while list >"$1/ps" 2>/dev/null
   awk -v g=$$ '$3 == g && $1 != g && $2 != g { n = 1 } END { exit !n }' "$1/ps"
 do sleep 2; done
 rm -f "$1/ps"

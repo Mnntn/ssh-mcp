@@ -191,7 +191,8 @@ it with its child processes; `ssh_job_list` shows the jobs of a server.
   user who logs out. Set it to `no`, or list the user in `KillExcludeUsers`.
 - `exited 0 (child processes still running)`: the command ended but left
   processes in the background. `ssh_job_cancel` stops them. It works only under
-  the server name that started the job.
+  the server name that started the job. A process that the command detached with
+  `setsid`, or handed to systemd, is no longer a part of the job.
 
 ## Files
 
