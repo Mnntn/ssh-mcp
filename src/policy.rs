@@ -50,6 +50,9 @@ pub struct Plan {
     /// The final command line sent to the server. For R tools that run
     /// several commands, a short description of the call.
     pub command: String,
+    /// The script that runs when `command` only names what it does.
+    /// `deny_patterns` apply to both.
+    pub script: Option<String>,
     /// An L call that changes the owner's trust state: `ssh_host_key
     /// accept|remove` (ADR 2.3, 4.5).
     pub local_write: bool,
@@ -64,9 +67,15 @@ impl Plan {
             class,
             action: action.map(str::to_string),
             command: command.into(),
+            script: None,
             local_write: false,
             deny_read: false,
         }
+    }
+
+    pub fn script(mut self, script: String) -> Self {
+        self.script = Some(script);
+        self
     }
 
     /// Check `deny_patterns` for this plan in every class.
@@ -149,7 +158,10 @@ pub fn decide(s: &Settings, plan: &Plan) -> Decision {
         Err(e) => return Decision::Deny(e),
     };
     // Deny is stronger than allow, in every mode.
-    if let Some(p) = deny.iter().find(|re| re.is_match(&plan.command)) {
+    let denied = |re: &&Regex| {
+        re.is_match(&plan.command) || plan.script.as_ref().is_some_and(|s| re.is_match(s))
+    };
+    if let Some(p) = deny.iter().find(denied) {
         return Decision::Deny(format!("команда совпала с deny_patterns {:?}", p.as_str()));
     }
 

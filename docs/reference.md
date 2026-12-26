@@ -56,7 +56,7 @@ return an error that says whether it ended (see [Command results](#command-resul
 
 ## Inventory
 
-The broker owner reads `~/.config/ssh-mcp/servers.toml` or `SSH_MCP_INVENTORY`.
+The daemon reads `~/.config/ssh-mcp/servers.toml` or `SSH_MCP_INVENTORY`.
 It reloads on a change in size or modification time. Check `ssh_list_servers`
 after editing. A syntax error blocks named calls. An invalid server entry
 can leave that server unavailable while others continue to work.
@@ -214,11 +214,10 @@ path that is absolute or starts with `~/`.
 - The data is staged next to the target, its size is checked, then it is moved
   into place. A dropped connection leaves the old file as it was.
 - An existing file keeps its mode, owner and group, and a symlink stays a
-  symlink. The file gets a new inode, so a hard link or a container that mounts
-  this single file keeps the old content. A rewrite in place can clear the
-  setuid and setgid bits.
-  When the owner, group or ACL cannot be kept, the file is rewritten in place
-  instead, which is not atomic. If that fails, the error names a file on the
+  symlink. The file gets a new inode, so a container that mounts this single
+  file keeps the old content until it restarts.
+- When the owner, group or ACL cannot be kept, or the file has a second hard
+  link, it is rewritten in place instead, which is not atomic. If that fails, the error names a file on the
   server with the whole new content.
 - The remote path of a write must not contain `..`.
 - The account needs a POSIX `sh`. Uploads to an SFTP-only account go straight
@@ -273,31 +272,54 @@ It requires unrestricted mode.
 
 ## Broker (multi-instance connection sharing)
 
-The first instance becomes the owner of a per-machine rendezvous endpoint and holds the
-live connections:
+One process, `ssh-mcp daemon`, holds the SSH connections, sessions and tunnels
+of all clients ([ADR 0002](adr/0002-connection-daemon.md)). The process that a
+client starts forwards `tools/call` to it, so a connection opened in one client
+is usable from another, and closing a client breaks nothing for the others. The
+first client starts the daemon. There is no service to install.
 
-- **Windows:** the named pipe `\\.\pipe\ssh-mcp-broker-v1`.
-- **Linux/macOS:** the Unix socket `broker-v1.sock` in the directory `ssh-mcp-<uid>`
+The daemon exits:
+
+- after 10 minutes without clients, running calls, sessions and tunnels;
+- after 12 hours without clients when sessions or tunnels are open. It closes
+  them, also a tunnel that carries traffic;
+- on `ssh-mcp daemon stop`. That closes sessions and tunnels and cuts running
+  calls.
+
+`ssh-mcp daemon status` shows its version, process ID, clients, running calls,
+sessions and tunnels. Its log is `~/.local/state/ssh-mcp/daemon.log`.
+
+**Upgrade.** Replace the binary; use a new file and `mv`, not a write into the
+old one. The first client with the new version starts a new daemon. The old one
+serves the clients it has until they leave, with their sessions and tunnels. New
+clients do not see those. Versions up to 0.2.0 use another endpoint, so old and
+new processes run side by side and share nothing.
+
+**Environment.** The daemon keeps the environment of the client that started
+it, with `SSH_MCP_INVENTORY` and `SSH_MCP_*_PASSWORD`. After a change there
+close the old clients, run `ssh-mcp daemon stop`, then start new ones: an old
+client would start the daemon with the old environment. When its ssh-agent is gone, it uses the `SSH_AUTH_SOCK`
+of the client that connected last.
+
+**Endpoint.**
+
+- **Windows:** the named pipe `\\.\pipe\ssh-mcp-broker-v2`.
+- **Linux/macOS:** the Unix socket `broker-v2.sock` in the directory `ssh-mcp-<uid>`
   under `$XDG_RUNTIME_DIR` (or the temp dir when it is unset). The directory is 0700 and
   must belong to the current user; the socket is 0600. If that path is longer than the
   `sun_path` limit (103 bytes on macOS), the directory is `/tmp/ssh-mcp-<uid>` instead.
-  If no usable path exists, the error is logged and the instance runs as a standalone
-  owner.
 
-Later instances act as proxies that forward `tools/call` to the owner, so a connection
-opened in one client is usable from another. Tool schemas are served locally by every
-instance. On a platform with neither transport, each instance is a standalone owner.
+**Failures.** If the daemon does not start (on Windows also when the client's job
+forbids to leave it), the client's own process holds the
+connections and serves the endpoint; they end with that client. The reason goes
+to stderr. If there is no usable endpoint, each process works alone.
 
-If the owner process exits, the next call through a proxy runs the election again. One
-process becomes the new owner: it reads its own inventory, keeps the pool, the audit log
-and the tunnels, and checks the policy itself. The other proxies connect to it. On Unix
-the election runs under a lock file next to the socket, so two proxies never both become
-owners. Connections and tunnels of the old owner are lost; the new owner opens a
-connection again on the first call that names the server.
-
-A call is repeated after the election once, and only if it never reached the old owner.
-If the owner exited while the call was running, the result is unknown: the call returns
-an error and is not repeated. Check the server state before you run it again.
+When the daemon is gone, the next call starts a new one. Connections, sessions
+and tunnels of the old one are lost; a call that names a server opens its
+connection again. A call is repeated once, and only if it never reached the old
+daemon. If the daemon ended while the call was running, the result is unknown:
+the call returns an error and is not repeated. Check the server state before you
+run it again.
 
 ## Migrating from mcp-ssh-manager
 

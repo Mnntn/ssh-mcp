@@ -19,6 +19,7 @@ use serde_json::{json, Map, Value};
 use crate::inventory::{self, Resolved, Server};
 use crate::policy::{shell_quote, Class, Plan};
 use crate::server::{note_exit, Endpoint, SshMcpServer};
+use crate::ssh_config;
 use crate::tools::local_path;
 
 const DEFAULT_TIMEOUT_MS: u64 = 300_000;
@@ -346,8 +347,12 @@ fn rsync_command(args: &[String]) -> tokio::process::Command {
     cmd
 }
 
-async fn run_rsync(args: &[String], timeout: Duration) -> Result<Run, String> {
+/// `agent`: the agent's socket. The one in our environment may be gone.
+async fn run_rsync(args: &[String], agent: Option<&str>, timeout: Duration) -> Result<Run, String> {
     let mut cmd = rsync_command(args);
+    if let Some(socket) = agent {
+        cmd.env("SSH_AUTH_SOCK", socket);
+    }
     let out = tokio::time::timeout(timeout, cmd.output())
         .await
         .map_err(|_| {
@@ -378,7 +383,13 @@ impl SshMcpServer {
         let ep = self.endpoint(&server).await;
         let has_key = ep.identity_files.iter().any(|k| k.exists());
         let has_password = inventory::env_secrets(&server.name).0.is_some();
-        let agent = server.use_agent && std::env::var_os("SSH_AUTH_SOCK").is_some();
+        let agent_socket = match server.use_agent {
+            true => ssh_config::live_agent_socket().await,
+            false => None,
+        };
+        // Even when no agent answers here, ssh may know one (`IdentityAgent`).
+        let agent = agent_socket.is_some()
+            || (server.use_agent && std::env::var_os("SSH_AUTH_SOCK").is_some());
         let password_hint = format!(
             "'{}' has SSH_MCP_{}_PASSWORD set. ssh_sync never passes a password to rsync: \
              it needs a key file or a key in ssh-agent. For single files use ssh_upload_file \
@@ -405,9 +416,13 @@ impl SshMcpServer {
             p,
         );
         let start = std::time::Instant::now();
-        let run = run_rsync(&args, Duration::from_millis(p.timeout))
-            .await
-            .map_err(|e| ErrorData::internal_error(e, None))?;
+        let run = run_rsync(
+            &args,
+            agent_socket.as_deref(),
+            Duration::from_millis(p.timeout),
+        )
+        .await
+        .map_err(|e| ErrorData::internal_error(e, None))?;
         if let Some(code) = run.exit {
             note_exit(code);
         }

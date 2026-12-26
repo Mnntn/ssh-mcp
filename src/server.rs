@@ -67,6 +67,12 @@ pub struct SshMcpServer {
     pub known_hosts: known_hosts::Store,
     /// Persistent shell sessions of the owner.
     pub(crate) sessions: Sessions,
+    /// Clients and running calls of the owner.
+    #[cfg(any(windows, unix))]
+    pub(crate) life: Arc<crate::daemon::Life>,
+    /// Name of the MCP client behind the proxy that this instance serves, for
+    /// the audit log.
+    pub(crate) client: Arc<std::sync::OnceLock<String>>,
     pub(crate) tool_router: ToolRouter<SshMcpServer>,
 }
 
@@ -103,6 +109,9 @@ impl SshMcpServer {
             tunnels: Tunnels::default(),
             known_hosts: known_hosts::Store::default_paths(),
             sessions: Sessions::default(),
+            #[cfg(any(windows, unix))]
+            life: Default::default(),
+            client: Default::default(),
             tool_router: Self::build_router(),
         }
     }
@@ -184,6 +193,19 @@ impl SshMcpServer {
         mode: HostKeyMode,
     ) -> HostCheck {
         HostCheck::new(host, port, ssh, &self.known_hosts, mode)
+    }
+
+    /// Close every session and tunnel, before the process exits. `cut`: calls
+    /// were running.
+    pub(crate) async fn close_all(&self, cut: bool) {
+        let sessions = self.sessions.close_everything();
+        for tunnel in self.tunnels.list() {
+            self.tunnels.close(&tunnel.tunnel_id).await;
+        }
+        if cut || sessions > 0 {
+            // Their processes are told to stop over the network.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
     }
 
     fn ssh_config_file(&self) -> PathBuf {
@@ -590,6 +612,8 @@ impl SshMcpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        #[cfg(any(windows, unix))]
+        let _running = self.life.call();
         let args = request.arguments.clone().unwrap_or_default();
         let planned = crate::tools::plan_call(&request.name, &args, &self.inventory.current())
             .map_err(invalid_err)?;
@@ -677,7 +701,10 @@ impl SshMcpServer {
                     o.insert("content".into(), json!("(not logged)"));
                 }
             }
-            let client = peer.peer_info().map(|i| i.client_info.name.clone());
+            let client = match self.client.get() {
+                Some(name) => Some(name.clone()),
+                None => peer.peer_info().map(|i| i.client_info.name.clone()),
+            };
             let mut record = json!({
                 "id": id,
                 "ts": crate::audit::now(),
@@ -977,6 +1004,23 @@ impl ServerHandler for SshMcpServer {
         }
     }
 
+    /// Requests between ssh-mcp processes (see [`crate::daemon`]).
+    #[cfg(any(windows, unix))]
+    async fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CustomResult, ErrorData> {
+        match &self.role {
+            ServerRole::Owner => crate::daemon::answer(self, request).await,
+            ServerRole::Proxy(_) => Err(ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                request.method,
+                None,
+            )),
+        }
+    }
+
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(
             ServerCapabilities::builder()
@@ -985,7 +1029,7 @@ impl ServerHandler for SshMcpServer {
         )
         .with_server_info(Implementation::new(
             "ssh-mcp",
-            env!("CARGO_PKG_VERSION"),
+            crate::VERSION,
         ))
         .with_instructions(
             "ssh-mcp: SSH administration of Linux servers. \
@@ -1838,9 +1882,10 @@ allow_patterns = ['^ls(']
         let sock = rig.dir.join("b.sock");
         if !sock.exists() {
             let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-            tokio::spawn(crate::broker::serve_owner(
-                crate::broker::OwnerListener(listener),
+            tokio::spawn(crate::daemon::serve(
+                crate::broker::OwnerListener::new(listener),
                 rig.owner.clone(),
+                None,
             ));
         }
         let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
@@ -1848,7 +1893,7 @@ allow_patterns = ['^ls(']
         let peer = crate::broker::handshake_client(stream, stdio.clone())
             .await
             .unwrap();
-        let link = crate::broker::ProxyLink::new(sock, stdio, peer);
+        let link = crate::broker::ProxyLink::new(sock, stdio, None, peer);
         let proxy = SshMcpServer::new_proxy(Arc::new(link));
         let (a, b) = tokio::io::duplex(1 << 16);
         let server = tokio::spawn(async move { proxy.serve(a).await.unwrap() });
@@ -2108,7 +2153,9 @@ allow_patterns = ['^ls(']
         policy_cases(&mut rig, true).await;
         check_audit(&rig).await;
         let lines = audit_lines(&rig);
-        assert!(lines.iter().any(|l| l["client"] == "ssh-mcp-proxy"));
+        // The client behind the proxy, not the proxy.
+        assert!(lines.iter().any(|l| l["client"] == "human"));
+        assert!(lines.iter().all(|l| l["client"] != "ssh-mcp-proxy"));
         std::fs::remove_dir_all(&rig.dir).ok();
     }
 

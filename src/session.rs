@@ -159,6 +159,16 @@ impl Sessions {
         before - map.len()
     }
 
+    /// Close every session; returns how many there were.
+    pub(crate) fn close_everything(&self) -> usize {
+        std::mem::take(&mut *self.map()).len()
+    }
+
+    /// Sessions that can still run a command.
+    pub(crate) fn open_count(&self) -> usize {
+        self.map().values().filter(|e| !e.broken).count()
+    }
+
     pub(crate) fn list(&self) -> Vec<SessionInfo> {
         let mut out: Vec<SessionInfo> = self
             .map()

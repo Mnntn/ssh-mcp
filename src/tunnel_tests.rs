@@ -354,9 +354,17 @@ async fn close_frees_the_port_and_cuts_open_connections() {
     let id = json!({"tunnelId": t["tunnelId"]});
     rig.call("ssh_tunnel_close", id.clone()).await.unwrap();
 
-    TcpListener::bind(("127.0.0.1", port))
-        .await
-        .expect("the port is free right after close");
+    // Other tests start processes. Between fork and exec such a child holds a
+    // copy of the listener, so the port may stay busy for a moment.
+    let mut bound = TcpListener::bind(("127.0.0.1", port)).await;
+    for _ in 0..50 {
+        if bound.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        bound = TcpListener::bind(("127.0.0.1", port)).await;
+    }
+    bound.expect("the port is free after close");
     let n = tokio::time::timeout(Duration::from_secs(5), open.read(&mut [0u8; 1]))
         .await
         .expect("the open connection is cut");
