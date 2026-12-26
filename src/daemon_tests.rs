@@ -84,7 +84,13 @@ async fn call(c: &Link, tool: &'static str, args: Value) -> Result<String, Strin
 }
 
 async fn ends(daemon: &mut JoinHandle<()>, limit: Duration) -> bool {
-    tokio::time::timeout(limit, daemon).await.is_ok()
+    match tokio::time::timeout(limit, daemon).await {
+        Ok(ended) => {
+            ended.expect("the daemon panicked");
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 #[tokio::test]
@@ -179,6 +185,25 @@ async fn a_released_daemon_serves_its_clients_and_then_exits() {
     assert!(!ends(&mut rig.daemon, Duration::from_millis(500)).await);
     drop(old);
     assert!(ends(&mut rig.daemon, Duration::from_secs(40)).await);
+}
+
+#[tokio::test]
+async fn a_daemon_that_lost_its_socket_exits_when_unused() {
+    let limits = Limits {
+        idle: Duration::from_secs(2),
+        alone: Duration::from_secs(600),
+    };
+    let mut rig = rig("dm-lost", limits).await;
+    let c = client(&rig.sock).await;
+    // Another owner took the path.
+    std::fs::remove_file(&rig.sock).unwrap();
+    std::fs::write(&rig.sock, "").unwrap();
+    assert!(!ends(&mut rig.daemon, Duration::from_millis(500)).await);
+    assert!(call(&c, "ssh_session_list", json!({})).await.is_ok());
+    drop(c);
+    // At once, not after the idle limit.
+    assert!(ends(&mut rig.daemon, Duration::from_millis(1500)).await);
+    std::fs::remove_file(&rig.sock).ok();
 }
 
 #[tokio::test]

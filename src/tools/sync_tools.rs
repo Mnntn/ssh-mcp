@@ -387,7 +387,9 @@ impl SshMcpServer {
             true => ssh_config::live_agent_socket().await,
             false => None,
         };
-        let agent = agent_socket.is_some();
+        // Even when no agent answers here, ssh may know one (`IdentityAgent`).
+        let agent = agent_socket.is_some()
+            || (server.use_agent && std::env::var_os("SSH_AUTH_SOCK").is_some());
         let password_hint = format!(
             "'{}' has SSH_MCP_{}_PASSWORD set. ssh_sync never passes a password to rsync: \
              it needs a key file or a key in ssh-agent. For single files use ssh_upload_file \

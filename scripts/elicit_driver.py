@@ -32,7 +32,8 @@ mode = "unrestricted"
 confirm = "writes"
 allow_patterns = ['^uptime$']
 """)
-ENV = dict(os.environ, XDG_RUNTIME_DIR=WORK, SSH_MCP_INVENTORY=INV, RUST_LOG="info")
+ENV = dict(os.environ, XDG_RUNTIME_DIR=WORK, SSH_MCP_INVENTORY=INV, RUST_LOG="info",
+           SSH_MCP_PIPE=rf"\\.\pipe\ssh-mcp-driver-{os.getpid()}")
 
 
 class Client:

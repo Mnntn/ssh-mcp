@@ -195,14 +195,15 @@ impl SshMcpServer {
         HostCheck::new(host, port, ssh, &self.known_hosts, mode)
     }
 
-    /// Close every session and tunnel, before the process exits.
-    pub(crate) async fn close_all(&self) {
+    /// Close every session and tunnel, before the process exits. `cut`: calls
+    /// were running.
+    pub(crate) async fn close_all(&self, cut: bool) {
         let sessions = self.sessions.close_everything();
         for tunnel in self.tunnels.list() {
             self.tunnels.close(&tunnel.tunnel_id).await;
         }
-        if sessions > 0 {
-            // Their shells are told to stop over the network.
+        if cut || sessions > 0 {
+            // Their processes are told to stop over the network.
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     }
@@ -1882,7 +1883,7 @@ allow_patterns = ['^ls(']
         if !sock.exists() {
             let listener = tokio::net::UnixListener::bind(&sock).unwrap();
             tokio::spawn(crate::daemon::serve(
-                crate::broker::OwnerListener(listener),
+                crate::broker::OwnerListener::new(listener),
                 rig.owner.clone(),
                 None,
             ));

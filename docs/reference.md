@@ -296,8 +296,9 @@ clients do not see those. Versions up to 0.2.0 use another endpoint, so old and
 new processes run side by side and share nothing.
 
 **Environment.** The daemon keeps the environment of the client that started
-it, with `SSH_MCP_INVENTORY` and `SSH_MCP_*_PASSWORD`. After a change there run
-`ssh-mcp daemon stop`. When its ssh-agent is gone, it uses the `SSH_AUTH_SOCK`
+it, with `SSH_MCP_INVENTORY` and `SSH_MCP_*_PASSWORD`. After a change there
+close the old clients, run `ssh-mcp daemon stop`, then start new ones: an old
+client would start the daemon with the old environment. When its ssh-agent is gone, it uses the `SSH_AUTH_SOCK`
 of the client that connected last.
 
 **Endpoint.**
@@ -308,7 +309,8 @@ of the client that connected last.
   must belong to the current user; the socket is 0600. If that path is longer than the
   `sun_path` limit (103 bytes on macOS), the directory is `/tmp/ssh-mcp-<uid>` instead.
 
-**Failures.** If the daemon does not start, the client's own process holds the
+**Failures.** If the daemon does not start (on Windows also when the client's job
+forbids to leave it), the client's own process holds the
 connections and serves the endpoint; they end with that client. The reason goes
 to stderr. If there is no usable endpoint, each process works alone.
 
