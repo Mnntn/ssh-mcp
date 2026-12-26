@@ -47,6 +47,12 @@ return an error that says whether it ended (see [Command results](#command-resul
   canonicalization and OpenSSH's own defaults (User = the local account, Port 22) all
   behave exactly as they do for `ssh` itself. Explicit arguments still win. With no
   `ssh` on PATH, only the local account name is inferred.
+- **ProxyJump** from `~/.ssh/config` works in every tool, with several hosts too. The
+  address, user and keys of a jump host come from its own `Host` block, a password from
+  `SSH_MCP_<HOST>_PASSWORD`. Its host key is always checked strictly, whatever `host_key`
+  the server has; add it with `ssh <jump host>` in a terminal. The policy of the target
+  server applies; there is none for the jump host. With `ProxyCommand` the tools return an
+  error; only `ssh_sync` supports it.
 - **ssh-agent:** identities held by the agent are offered after any password and key file.
   On Unix the socket comes from `SSH_AUTH_SOCK`; on Windows the OpenSSH named pipe
   (`\\.\pipe\openssh-ssh-agent`) is used when that variable is unset. Pass

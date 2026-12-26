@@ -21,6 +21,9 @@ pub struct VpsClientHandler {
     pub forward_to: Option<u16>,
     /// Those connections; they end with the SSH session.
     pub forwarded: tokio::task::JoinSet<()>,
+    /// The connection to the jump host that this one goes through. It ends
+    /// with this one.
+    pub _via: Option<Handle<VpsClientHandler>>,
 }
 
 impl russh::client::Handler for VpsClientHandler {

@@ -567,6 +567,7 @@ mod tests {
             user: Some("from-config".into()),
             identity_files: Vec::new(),
             known_hosts: Default::default(),
+            proxy: Default::default(),
             ssh_hint: String::new(),
         };
         let rsh = |server: &Server| {

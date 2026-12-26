@@ -21,7 +21,7 @@ use crate::inventory::{self, InventoryStore, LoadState, Resolved, Server, ADHOC_
 use crate::known_hosts::{self, HostCheck};
 use crate::policy::{self, Decision, Plan, Settings};
 use crate::session::Sessions;
-use crate::ssh_config::{self, Credentials, HostDefaults};
+use crate::ssh_config::{self, Credentials, HostDefaults, Proxy};
 use crate::state::{
     client_config, exec_command, ChannelSlot, ConnectionPool, ExecError, Remote, SshConnection,
     VpsClientHandler, OUTPUT_LIMIT, PARTIAL_OUTPUT,
@@ -144,6 +144,7 @@ pub(crate) struct Endpoint {
     pub user: Option<String>,
     pub identity_files: Vec<PathBuf>,
     pub known_hosts: known_hosts::SshKnownHosts,
+    pub proxy: Proxy,
     /// What the owner types to check the key by hand (ADR 4.2).
     pub ssh_hint: String,
 }
@@ -169,6 +170,7 @@ impl Endpoint {
             user: server.user.clone().or(d.username),
             identity_files,
             known_hosts: d.known_hosts,
+            proxy: d.proxy,
             ssh_hint,
         }
     }
@@ -279,6 +281,7 @@ impl SshMcpServer {
             Some(&server.name),
             &ep.ssh_hint,
             forward_to,
+            self.jump(ep.proxy, server.use_agent).await?,
         )
         .await?;
         self.note_host_key(server, &check);
@@ -298,6 +301,83 @@ impl SshMcpServer {
         Ok(SshConnection::new(
             session, ep.host, ep.port, username, true,
         ))
+    }
+
+    /// Connect to the jump hosts of `proxy`, each through the one before, and
+    /// return the last connection. Their host keys are always checked
+    /// strictly. The keys, the user and the address of a jump host come from
+    /// its own `Host` block, a password from `SSH_MCP_<HOST>_PASSWORD`.
+    pub(crate) async fn jump(
+        &self,
+        proxy: Proxy,
+        use_agent: bool,
+    ) -> Result<Option<SshHandle>, String> {
+        const MAX_JUMPS: usize = 8;
+        let unsupported = |of: &str| {
+            format!(
+                "{of}~/.ssh/config sets ProxyCommand (or a ProxyJump that ssh-mcp cannot read) \
+                 for this host. ssh-mcp supports only ProxyJump"
+            )
+        };
+        let mut hops = std::collections::VecDeque::new();
+        // The first jump host may have a ProxyJump of its own. For the others
+        // the list says how to reach them, as in OpenSSH.
+        let mut next = proxy;
+        loop {
+            let jumps = match next {
+                Proxy::None => break,
+                Proxy::Command => {
+                    let of = hops
+                        .front()
+                        .map(|(j, _): &(ssh_config::Jump, _)| format!("jump host '{}': ", j.host));
+                    return Err(unsupported(&of.unwrap_or_default()));
+                }
+                Proxy::Jump(jumps) => jumps,
+            };
+            for jump in jumps.into_iter().rev() {
+                let defaults = self.ssh_lookup(&jump.host).await;
+                hops.push_front((jump, defaults));
+            }
+            if hops.len() > MAX_JUMPS {
+                return Err(format!(
+                    "over {MAX_JUMPS} jump hosts: does a jump host in ~/.ssh/config jump to itself?"
+                ));
+            }
+            next = hops
+                .front()
+                .map(|(_, d)| d.proxy.clone())
+                .unwrap_or_default();
+        }
+
+        let mut last = None;
+        for (jump, d) in hops {
+            let of = |e: String| format!("jump host '{}': {e}", jump.host);
+            let host = d.hostname.unwrap_or_else(|| jump.host.clone());
+            let port = jump.port.or(d.port).unwrap_or(22);
+            let username = jump
+                .user
+                .or(d.username)
+                .ok_or_else(|| of("no username: set User in ~/.ssh/config".into()))?;
+            let check = self.host_check(&host, port, &d.known_hosts, HostKeyMode::Strict);
+            let hint = match jump.port {
+                Some(port) => ssh_hint(&jump.host, port),
+                None => format!("ssh {}", jump.host),
+            };
+            let mut session = open_session(&host, port, &check, None, &hint, None, last)
+                .await
+                .map_err(of)?;
+            let (password, passphrase) = inventory::env_secrets(&jump.host);
+            let credentials = Credentials {
+                username,
+                password,
+                identity_files: d.identity_files,
+                passphrase,
+                use_agent,
+            };
+            log_in(&mut session, credentials).await.map_err(of)?;
+            last = Some(session);
+        }
+        Ok(last)
     }
 
     /// Warn and audit what the host key check let through without a match:
@@ -873,9 +953,10 @@ pub(crate) async fn open_session(
     server: Option<&str>,
     ssh_hint: &str,
     forward_to: Option<u16>,
-) -> Result<russh::client::Handle<VpsClientHandler>, String> {
+    via: Option<SshHandle>,
+) -> Result<SshHandle, String> {
     let addr = format!("{host}:{port}");
-    let result = connect_raw(host, port, check, forward_to).await;
+    let result = connect_raw(host, port, check, forward_to, via).await;
     match result {
         Ok(h) => Ok(h),
         Err(e) => Err(match check.seen() {
@@ -908,25 +989,36 @@ pub(crate) async fn log_in(
         })
 }
 
-/// TCP connect and key exchange only.
+pub(crate) type SshHandle = russh::client::Handle<VpsClientHandler>;
+
+/// TCP connect, or a channel of the jump host `via`, and key exchange only.
 pub(crate) async fn connect_raw(
     host: &str,
     port: u16,
     check: &HostCheck,
     forward_to: Option<u16>,
-) -> Result<russh::client::Handle<VpsClientHandler>, russh::Error> {
+    via: Option<SshHandle>,
+) -> Result<SshHandle, russh::Error> {
     let config = client_config(&check.known_algorithms());
-    let handler = VpsClientHandler {
+    let handler = |via| VpsClientHandler {
         check: check.clone(),
         forward_to,
         forwarded: Default::default(),
+        _via: via,
     };
-    tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        russh::client::connect(config, (host, port), handler),
-    )
-    .await
-    .unwrap_or(Err(russh::Error::ConnectionTimeout))
+    let connect = async {
+        let Some(jump) = via else {
+            return russh::client::connect(config, (host, port), handler(None)).await;
+        };
+        let stream = jump
+            .channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0)
+            .await?
+            .into_stream();
+        russh::client::connect_stream(config, stream, handler(Some(jump))).await
+    };
+    tokio::time::timeout(CONNECT_TIMEOUT, connect)
+        .await
+        .unwrap_or(Err(russh::Error::ConnectionTimeout))
 }
 
 /// Limit for the TCP connect and the key exchange. The system's own limit is
@@ -1362,7 +1454,11 @@ pub(crate) mod tests {
     }
 
     /// [`owner`] with the given text as the OpenSSH client config.
-    fn owner_with_ssh_config(name: &str, port: u16, ssh_config: &str) -> (SshMcpServer, PathBuf) {
+    pub(crate) fn owner_with_ssh_config(
+        name: &str,
+        port: u16,
+        ssh_config: &str,
+    ) -> (SshMcpServer, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "ssh-mcp-test-server-{}-{}",
             std::process::id(),

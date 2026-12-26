@@ -340,7 +340,12 @@ impl SshMcpServer {
         // ADR 4.4: one-off connections are always strict.
         let check = self.host_check(&host, port, &defaults.known_hosts, HostKeyMode::Strict);
         let hint = crate::server::ssh_hint(&host, port);
-        let mut session = open_session(&host, port, &check, None, &hint, None)
+        let use_agent = params.use_agent.unwrap_or(true);
+        let via = self
+            .jump(defaults.proxy, use_agent)
+            .await
+            .map_err(internal_err)?;
+        let mut session = open_session(&host, port, &check, None, &hint, None, via)
             .await
             .map_err(internal_err)?;
 
@@ -351,7 +356,7 @@ impl SshMcpServer {
                 password: params.password,
                 identity_files,
                 passphrase: params.passphrase,
-                use_agent: params.use_agent.unwrap_or(true),
+                use_agent,
             },
         )
         .await

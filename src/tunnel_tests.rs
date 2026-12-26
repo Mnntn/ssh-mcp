@@ -25,6 +25,7 @@ use crate::server::SshMcpServer;
 #[derive(Clone, Default)]
 struct Sshd {
     conns: Arc<AtomicUsize>,
+    live: Arc<AtomicUsize>,
     handles: Arc<std::sync::Mutex<Vec<russh::server::Handle>>>,
 }
 
@@ -120,7 +121,12 @@ async fn start_sshd() -> (u16, Sshd) {
                 russh::server::run_stream(config.clone(), stream, Conn::default()).await
             {
                 state.handles.lock().unwrap().push(running.handle());
-                tokio::spawn(running);
+                state.live.fetch_add(1, Ordering::SeqCst);
+                let live = state.live.clone();
+                tokio::spawn(async move {
+                    let _ = running.await;
+                    live.fetch_sub(1, Ordering::SeqCst);
+                });
             }
         }
     });
@@ -459,4 +465,70 @@ async fn bad_arguments_are_refused_before_connecting() {
         rig.call("ssh_tunnel_create", args).await.unwrap_err();
     }
     assert_eq!(rig.sshd.conns.load(Ordering::SeqCst), 0);
+}
+
+// ── ProxyJump (#49) ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_command_goes_through_the_jump_hosts() {
+    use crate::server::tests::{owner_with_ssh_config, start_server, test_host_key};
+    let (target, counters) = start_server().await;
+    let (port_a, gate_a) = start_sshd().await;
+    let (port_b, gate_b) = start_sshd().await;
+    // `pj-b` is reached through `pj-a`, by its own block.
+    let config = format!(
+        "Host pj-target\n\tProxyJump pj-b\n\
+         Host pj-b\n\tHostName 127.0.0.1\n\tPort {port_b}\n\tUser b\n\tProxyJump a@pj-a:{port_a}\n\
+         Host pj-a\n\tHostName 127.0.0.1\n\
+         Host pj-loop\n\tHostName 127.0.0.1\n\tProxyJump pj-loop\n\
+         Host pj-cmd\n\tHostName 127.0.0.1\n\tProxyCommand nc %h %p\n"
+    );
+    let (mcp, dir) = owner_with_ssh_config("pj-target", target, &config);
+    for host in ["PJ_A", "PJ_B"] {
+        std::env::set_var(format!("SSH_MCP_{host}_PASSWORD"), "pw");
+    }
+    let trust = |port: u16| {
+        let name = format!("[127.0.0.1]:{port}");
+        crate::known_hosts::append(&mcp.known_hosts.own, &name, &test_host_key(7), false).unwrap()
+    };
+
+    // The key of each jump host is checked, before the next one is asked.
+    let e = mcp.exec("pj-target", "hi", 5_000).await.unwrap_err();
+    assert!(
+        e.message.contains("jump host 'pj-a'") && e.message.contains("is unknown"),
+        "{e}"
+    );
+    trust(port_a);
+    let e = mcp.exec("pj-target", "hi", 5_000).await.unwrap_err();
+    assert!(
+        e.message.contains("jump host 'pj-b'") && e.message.contains("is unknown"),
+        "{e}"
+    );
+    assert_eq!(counters.conns.load(Ordering::SeqCst), 0);
+    trust(port_b);
+    mcp.exec("pj-target", "hi", 5_000).await.unwrap();
+    assert_eq!(counters.conns.load(Ordering::SeqCst), 1);
+    let live = || {
+        (
+            gate_a.live.load(Ordering::SeqCst),
+            gate_b.live.load(Ordering::SeqCst),
+        )
+    };
+    assert_eq!(live(), (1, 1));
+
+    // The connections to the jump hosts end with the one to the server.
+    mcp.pool.remove("pj-target").await;
+    for _ in 0..100 {
+        if live() == (0, 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(live(), (0, 0));
+
+    for (alias, why) in [("pj-loop", "jump to itself"), ("pj-cmd", "ProxyCommand")] {
+        let e = mcp.exec(alias, "hi", 5_000).await.unwrap_err();
+        assert!(e.message.contains(why), "{e}");
+    }
+    std::fs::remove_dir_all(dir).ok();
 }
