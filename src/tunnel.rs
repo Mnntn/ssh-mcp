@@ -148,10 +148,11 @@ impl Tunnels {
         entry.task.abort();
         let _ = entry.task.await;
         if let Link::Own(c) = &entry.link {
-            let _ = c
+            // A connection that hangs is closed when it is dropped.
+            let bye = c
                 .handle
-                .disconnect(Disconnect::ByApplication, "tunnel closed", "en")
-                .await;
+                .disconnect(Disconnect::ByApplication, "tunnel closed", "en");
+            let _ = tokio::time::timeout(Duration::from_secs(3), bye).await;
         }
         Some(entry.info)
     }

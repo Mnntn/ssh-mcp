@@ -54,7 +54,11 @@ pub struct OwnerListener {
     next: tokio::net::windows::named_pipe::NamedPipeServer,
 }
 #[cfg(unix)]
-pub struct OwnerListener(pub(crate) tokio::net::UnixListener);
+pub struct OwnerListener {
+    listener: tokio::net::UnixListener,
+    /// The socket's path and what identifies the file there.
+    place: Option<(Addr, (u64, u64))>,
+}
 
 /// The stdio peer of a proxy process: the MCP client (Claude Code, T3, …)
 /// that started it. Filled once the stdio side has initialized.
@@ -597,6 +601,11 @@ pub(crate) async fn bind_free(addr: &Addr) -> Result<OwnerListener, String> {
 
 #[cfg(windows)]
 impl OwnerListener {
+    /// A pipe has its name as long as it is open.
+    pub(crate) fn in_place(&self) -> bool {
+        true
+    }
+
     /// The next client. Nothing is lost when this future is dropped.
     pub(crate) async fn accept(
         &mut self,
@@ -750,15 +759,42 @@ pub(crate) async fn attach(path: &Addr, stdio: &StdioPeer) -> Option<Link> {
 pub(crate) async fn bind_free(path: &Addr) -> Result<OwnerListener, String> {
     let _ = std::fs::remove_file(path);
     bind_private(path)
-        .map(OwnerListener)
+        .map(OwnerListener::new)
         .map_err(|e| format!("cannot bind: {e}"))
 }
 
 #[cfg(unix)]
+fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(unix)]
 impl OwnerListener {
+    pub(crate) fn new(listener: tokio::net::UnixListener) -> Self {
+        let path = listener
+            .local_addr()
+            .ok()
+            .and_then(|a| a.as_pathname().map(Addr::from));
+        let place = path.and_then(|p| file_id(&p).map(|id| (p, id)));
+        Self { listener, place }
+    }
+
+    /// Whether clients still find this socket. Its directory can be removed
+    /// (systemd does that after the last logout), and another owner can take
+    /// the path of one that did not answer.
+    pub(crate) fn in_place(&self) -> bool {
+        match &self.place {
+            Some((path, id)) => file_id(path) == Some(*id),
+            None => true,
+        }
+    }
+
     /// The next client. Nothing is lost when this future is dropped.
     pub(crate) async fn accept(&mut self) -> std::io::Result<tokio::net::UnixStream> {
-        self.0.accept().await.map(|(stream, _)| stream)
+        self.listener.accept().await.map(|(stream, _)| stream)
     }
 }
 

@@ -256,6 +256,9 @@ pub(crate) fn plan_cron(p: &CronParams) -> Result<Plan, String> {
         (None, true) => "sudo crontab ".to_string(),
         (None, false) => "crontab ".to_string(),
     };
+    // What the policy sees of a change. Not a command that exists: a pattern
+    // that allows it must not allow anything to `ssh_exec`.
+    let shown = user_flag.replace("crontab", "vps_cron");
     // The current table in `$c`. Only a user without one starts from nothing:
     // after any other failure a write would erase the table. BusyBox says
     // "can't open 'root': No such file or directory".
@@ -284,7 +287,7 @@ pub(crate) fn plan_cron(p: &CronParams) -> Result<Plan, String> {
                 .ok_or("'entry' required for add action")?;
             let entry = shell_quote(entry);
             (
-                format!("{user_flag}add {entry}"),
+                format!("{shown}add {entry}"),
                 format!(
                     "{read}{unchanged}{{ [ -z \"$c\" ] || printf '%s\\n' \"$c\"; printf '%s\\n' {entry}; }} \
                      | {user_flag}-"
@@ -303,7 +306,7 @@ pub(crate) fn plan_cron(p: &CronParams) -> Result<Plan, String> {
             }
             let pattern = shell_quote(pattern);
             (
-                format!("{user_flag}remove {pattern}"),
+                format!("{shown}remove {pattern}"),
                 format!(
                     "{read}n=$(printf '%s\\n' \"$c\" | grep -cF -- {pattern}); \
                      if [ \"$n\" = 0 ]; then echo 'no line matches, nothing changed' >&2; exit 1; fi; {unchanged}\
@@ -472,7 +475,7 @@ mod tests {
         );
         assert_eq!(
             add.command,
-            "sudo crontab -u www add '*/5 * * * * /srv/a.sh; true > /dev/null | cat'"
+            "sudo vps_cron -u www add '*/5 * * * * /srv/a.sh; true > /dev/null | cat'"
         );
         let ok = |plan: &Plan, allow: &str, deny: &str| {
             let list = |p: &str| match p {
@@ -488,16 +491,16 @@ mod tests {
             };
             matches!(decide(&s, plan), Decision::Allow(_))
         };
-        let pattern = r"^sudo crontab -u www add '.* /srv/a\.sh";
+        let pattern = r"^sudo vps_cron -u www add '.* /srv/a\.sh";
         assert!(ok(&add, pattern, ""));
         assert!(!ok(&add, "", ""));
         assert!(!ok(&add, "^sudo crontab -u www -l$", ""));
         // The script that runs has `crontab -u www -`.
         assert!(!ok(&add, pattern, r"crontab .*-\s*$"));
         let sly = plan(json!({"server": "s", "action": "add", "entry": "* * * * * $(id)"}));
-        assert!(!ok(&sly, "^crontab add", ""));
+        assert!(!ok(&sly, "^vps_cron add", ""));
         let remove = plan(json!({"server": "s", "action": "remove", "pattern": "a b"}));
-        assert!(ok(&remove, "^crontab remove 'a b'$", ""));
+        assert!(ok(&remove, "^vps_cron remove 'a b'$", ""));
     }
 
     #[test]

@@ -279,7 +279,7 @@ __SSH_MCP_SQL__
 Классы вызовов:
 
 - **R** — чтение: `db_list`, `db_query`, `vps_system_stats`, `vps_logs`, `vps_file_read`, `ssh_download_file`, `ssh_list_files`, `ssh_sync` с сервера или с `dryRun`, `vps_health_check`, а также действия чтения у `vps_process`, `vps_file_ops`, `vps_cron`, `vps_docker`, `ubuntu_service_control`, `ssh_session_start` (`cwd` проверяется как `cd '<путь>'`).
-- **W** — запись, команду строит ssh-mcp: `db_dump`, `ssh_upload_file` (проверяется как `sftp put '<путь>'`), `ssh_write_file` (проверяется как `write '<путь>' (<N> bytes, …)`), `ssh_sync` на сервер, `vps_process kill`, `vps_file_ops` кроме `find`, `vps_cron add|remove` (проверяется как `crontab add '<строка>'` или `crontab remove '<образец>'`, с `sudo` и `-u <user>`, если они заданы; `deny_patterns` видят и сам скрипт), `vps_docker start|stop|restart|pull`, `ubuntu_service_control start|stop|restart|reload|enable|disable`, `ssh_tunnel_create` (раздел «Туннели»).
+- **W** — запись, команду строит ssh-mcp: `db_dump`, `ssh_upload_file` (проверяется как `sftp put '<путь>'`), `ssh_write_file` (проверяется как `write '<путь>' (<N> bytes, …)`), `ssh_sync` на сервер, `vps_process kill`, `vps_file_ops` кроме `find`, `vps_cron add|remove` (проверяется как `vps_cron add '<строка>'` или `vps_cron remove '<образец>'`; с `sudo` и `user` строка начинается с `sudo vps_cron -u <user>`; `deny_patterns` видят и сам скрипт), `vps_docker start|stop|restart|pull`, `ubuntu_service_control start|stop|restart|reload|enable|disable`, `ssh_tunnel_create` (раздел «Туннели»).
 - **C** — команда агента: `ssh_exec`, `ssh_execute_group` (на каждом сервере), `vps_docker exec`, `ssh_session_send`, `ssh_job_start`.
 - **L** — локальные: `ssh_list_servers`, `ssh_connect`, `ssh_disconnect`, `ssh_tunnel_list`, `ssh_tunnel_close`, `ssh_host_key`, `ssh_session_list`, `ssh_session_close`. Политика их не проверяет, кроме `ssh_host_key accept|remove`: в `readonly` отказ, в `restricted` вопрос всегда, в `unrestricted` вопрос, если `confirm = "writes"`.
 
@@ -447,11 +447,11 @@ SSH-соединения, сессии и туннели всех клиенто
 
 **Обновление.** Замените бинарник: положите новый файл рядом и переименуйте через `mv`, не пишите поверх старого. Первый клиент новой версии запустит нового владельца. Старый обслуживает своих клиентов, их сессии и туннели, пока клиенты не уйдут. Новые клиенты этих сессий и туннелей не видят. Версии до 0.2.0 включительно используют другой сокет, поэтому старые и новые процессы работают рядом и ничего не делят.
 
-**Окружение.** Владелец сохраняет окружение клиента, который его запустил, в том числе `SSH_MCP_INVENTORY` и `SSH_MCP_*_PASSWORD`. Если вы их поменяли, выполните `ssh-mcp daemon stop`. Если ssh-agent владельца больше не отвечает, он берёт `SSH_AUTH_SOCK` последнего подключившегося клиента.
+**Окружение.** Владелец сохраняет окружение клиента, который его запустил, в том числе `SSH_MCP_INVENTORY` и `SSH_MCP_*_PASSWORD`. Если вы их поменяли, закройте старые клиенты, выполните `ssh-mcp daemon stop` и только потом откройте новые: старый клиент запустит владельца со старым окружением. Если ssh-agent владельца больше не отвечает, он берёт `SSH_AUTH_SOCK` последнего подключившегося клиента.
 
 **Сокет.** На Linux и macOS это `broker-v2.sock` в каталоге `ssh-mcp-<uid>` внутри `$XDG_RUNTIME_DIR` или временного каталога. На Windows используется именованный канал.
 
-**Сбои.** Если владелец не запустился, процесс клиента держит соединения сам, и они закрываются вместе с этим клиентом. Причина пишется в stderr.
+**Сбои.** Если владелец не запустился (на Windows и тогда, когда клиент не разрешает процессу выйти из своего job), процесс клиента держит соединения сам, и они закрываются вместе с этим клиентом. Причина пишется в stderr.
 
 Если владелец пропал, следующий вызов запускает нового. Старые соединения, сессии и туннели теряются. При обращении по имени новый владелец откроет SSH-соединение заново. Если предыдущая команда могла дойти до сервера, автоматического повтора не будет. Сначала проверьте результат на сервере.
 

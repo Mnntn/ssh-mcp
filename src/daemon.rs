@@ -211,6 +211,9 @@ pub const LIMITS: Limits = Limits {
 /// Limit for a new peer to finish `initialize`.
 const HELLO_LIMIT: Duration = Duration::from_secs(30);
 
+/// Limit for closing sessions and tunnels before the exit.
+const CLOSE_LIMIT: Duration = Duration::from_secs(20);
+
 /// Serve the endpoint. A daemon passes its `limits`, and then this returns
 /// when the daemon should exit. A chat's own process passes `None` and serves
 /// as long as it lives.
@@ -285,6 +288,11 @@ pub async fn serve(listener: OwnerListener, owner: SshMcpServer, limits: Option<
                 tracing::info!("asked to stop");
                 break;
             }
+            Phase::Open if listener.as_ref().is_some_and(|l| !l.in_place()) => {
+                listener = None;
+                life.phase.send_replace(Phase::Released);
+                tracing::warn!("the endpoint is gone; serving the connected clients");
+            }
             Phase::Open | Phase::Released => {}
         }
 
@@ -313,8 +321,12 @@ pub async fn serve(listener: OwnerListener, owner: SshMcpServer, limits: Option<
     drop(listener);
     // Time for the answer to `stop` to go out.
     tokio::time::sleep(Duration::from_millis(100)).await;
+    let cut = life.calls.load(Ordering::SeqCst) > 0;
     peers.shutdown().await;
-    owner.close_all().await;
+    let close = owner.close_all(cut);
+    if tokio::time::timeout(CLOSE_LIMIT, close).await.is_err() {
+        tracing::warn!("sessions or tunnels did not close in time");
+    }
 }
 
 // ── starting ─────────────────────────────────────────────────────────────────
@@ -356,6 +368,17 @@ pub(crate) fn launch(exe: &Path, addr: &Addr) -> std::io::Result<()> {
             Stdio::null()
         }
     });
+    // The daemon has another working directory.
+    for name in [
+        crate::inventory::INVENTORY_ENV,
+        crate::known_hosts::KNOWN_HOSTS_ENV,
+    ] {
+        if let Some(path) = std::env::var_os(name).filter(|p| !p.is_empty()) {
+            if !Path::new(&path).starts_with("~") {
+                cmd.env(name, std::path::absolute(path)?);
+            }
+        }
+    }
     detach(cmd)
 }
 
@@ -414,11 +437,10 @@ fn detach(mut cmd: std::process::Command) -> std::io::Result<()> {
             SetHandleInformation(handle, 1, 0);
         }
     }
-    let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
-    // The job of the client may forbid to leave it.
-    cmd.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB)
+    // When the client's job forbids to leave it, this fails: a daemon inside
+    // the job would end with the client.
+    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
         .spawn()
-        .or_else(|_| cmd.creation_flags(flags).spawn())
         .map(|_| ())
 }
 
@@ -494,7 +516,6 @@ pub async fn command(args: &[OsString]) -> i32 {
 /// The daemon itself. The proxy that started it holds the election lock.
 async fn run(addr: Addr) -> i32 {
     // That proxy may have given up on us and serve the endpoint itself.
-    #[cfg(unix)]
     if broker::attach(&addr, &Default::default()).await.is_some() {
         tracing::warn!(endpoint = %addr.display(), "another owner is there; daemon not started");
         return 1;

@@ -238,7 +238,7 @@ host_key = "accept-new"
 | `vps_file_ops` | `find` | R | да | да | да |
 | `vps_file_ops` | `mkdir`, `copy`, `chmod`, `chown`, `move`, `delete` | W | отказ | allow/deny | вопрос |
 | `vps_cron` | `list` | R | да | да | да |
-| `vps_cron` | `add`, `remove` | W | отказ | allow/deny по `crontab add '<строка>'`, `crontab remove '<образец>'`; deny и по скрипту | вопрос |
+| `vps_cron` | `add`, `remove` | W | отказ | allow/deny по `vps_cron add '<строка>'`, `vps_cron remove '<образец>'`; deny и по скрипту | вопрос |
 | `vps_docker` | `ps`, `logs`, `inspect` | R | да | да | да |
 | `vps_docker` | `start`, `stop`, `restart`, `pull` | W | отказ | allow/deny | вопрос |
 | `vps_docker` | `exec` | C | denylist | allow/deny | deny, вопрос |

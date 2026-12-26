@@ -13,9 +13,10 @@ fn git(args: &[&str]) -> Option<String> {
 fn main() {
     let time = git(&["log", "-1", "--format=%ct"]).unwrap_or_else(|| "0".into());
     println!("cargo:rustc-env=SSH_MCP_BUILD={time}");
-    println!("cargo:rerun-if-changed=build.rs");
+    // Without a reflog cargo falls back to every file of the package.
     if let Some(log) = git(&["rev-parse", "--git-path", "logs/HEAD"]) {
         if std::path::Path::new(&log).exists() {
+            println!("cargo:rerun-if-changed=build.rs");
             println!("cargo:rerun-if-changed={log}");
         }
     }
