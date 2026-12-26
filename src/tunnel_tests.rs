@@ -108,6 +108,9 @@ async fn start_sshd() -> (u16, Sshd) {
         keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[7u8; 32]))],
         auth_rejection_time: Duration::from_millis(1),
         auth_rejection_time_initial: Some(Duration::ZERO),
+        // OpenSSH reads on while it writes; a russh server does not, unless
+        // there is room for all that may come.
+        channel_buffer_size: 100_000,
         ..Default::default()
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -117,6 +120,8 @@ async fn start_sshd() -> (u16, Sshd) {
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             state.conns.fetch_add(1, Ordering::SeqCst);
+            let (read, write) = stream.into_split();
+            let stream = tokio::io::join(crate::server::read_ahead(read), write);
             if let Ok(running) =
                 russh::server::run_stream(config.clone(), stream, Conn::default()).await
             {
@@ -531,4 +536,111 @@ async fn a_command_goes_through_the_jump_hosts() {
         assert!(e.message.contains(why), "{e}");
     }
     std::fs::remove_dir_all(dir).ok();
+}
+
+/// A server `name` behind one jump host, with `target` as its port.
+async fn behind_a_jump(name: &str, target: u16) -> (SshMcpServer, std::path::PathBuf, Sshd) {
+    use crate::server::tests::{owner_with_ssh_config, test_host_key};
+    let (port, gate) = start_sshd().await;
+    let config = format!(
+        "Host {name}\n\tProxyJump {name}-gate\n\
+         Host {name}-gate\n\tHostName 127.0.0.1\n\tPort {port}\n\tUser g\n"
+    );
+    let (mcp, dir) = owner_with_ssh_config(name, target, &config);
+    let stem = crate::inventory::env_stem(&format!("{name}-gate"));
+    std::env::set_var(format!("SSH_MCP_{stem}_PASSWORD"), "pw");
+    let known = format!("[127.0.0.1]:{port}");
+    crate::known_hosts::append(&mcp.known_hosts.own, &known, &test_host_key(7), false).unwrap();
+    (mcp, dir, gate)
+}
+
+/// Parallel traffic in both directions, far over every window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_jump_host_carries_much_data_both_ways() {
+    const SIZE: usize = 12 * 1024 * 1024;
+    let (target, _sshd) = start_sshd().await;
+    let (mcp, dir, _gate) = behind_a_jump("pj-bulk", target).await;
+    let inv = dir.join("servers.toml");
+    let text = std::fs::read_to_string(&inv).unwrap();
+    std::fs::write(
+        &inv,
+        format!("{text}mode = \"unrestricted\"\naudit = false\n"),
+    )
+    .unwrap();
+    let (a, b) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(async move { mcp.serve(a).await.unwrap() });
+    let client = ().serve(b).await.unwrap();
+    let args = local("pj-bulk", start_echo().await);
+    let req = CallToolRequestParams::new("ssh_tunnel_create")
+        .with_arguments(args.as_object().unwrap().clone());
+    let answer = client.peer().call_tool(req).await.unwrap();
+    let text = answer.content[0].as_text().unwrap().text.clone();
+    let port = port_of(&serde_json::from_str(&text).unwrap(), "listen");
+
+    let mut all = JoinSet::new();
+    for _ in 0..4 {
+        all.spawn(async move {
+            let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (mut r, mut w) = s.into_split();
+            let send = tokio::spawn(async move {
+                let block = vec![7u8; 64 * 1024];
+                for _ in 0..SIZE / block.len() {
+                    w.write_all(&block).await.unwrap();
+                }
+                w
+            });
+            let mut got = vec![0; SIZE];
+            r.read_exact(&mut got).await.unwrap();
+            assert!(got.iter().all(|b| *b == 7));
+            drop(send.await.unwrap());
+        });
+    }
+    let done = tokio::time::timeout(Duration::from_secs(90), async {
+        while let Some(r) = all.join_next().await {
+            r.unwrap();
+        }
+    });
+    done.await
+        .expect("the traffic through the jump host stalled");
+    drop(server);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// A server that says hello and then nothing.
+#[tokio::test]
+async fn a_silent_server_leaves_no_connection_behind() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let open = Arc::new(AtomicUsize::new(0));
+    let count = open.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let count = count.clone();
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                s.write_all(b"SSH-2.0-silent\r\n").await.ok();
+                tokio::io::copy(&mut s, &mut tokio::io::sink()).await.ok();
+                count.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    let (mcp, dir, gate) = behind_a_jump("pj-silent", port).await;
+    assert!(mcp.exec("pj-silent", "hi", 1_000).await.is_err());
+    let (direct, dir2) = owner("pj-silent-direct", port);
+    assert!(direct.exec("pj-silent-direct", "hi", 1_000).await.is_err());
+    let left = || {
+        (
+            gate.live.load(Ordering::SeqCst),
+            open.load(Ordering::SeqCst),
+        )
+    };
+    for _ in 0..60 {
+        if left() == (0, 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(left(), (0, 0));
+    std::fs::remove_dir_all(dir).ok();
+    std::fs::remove_dir_all(dir2).ok();
 }

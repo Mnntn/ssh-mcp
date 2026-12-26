@@ -490,10 +490,12 @@ pub async fn command(args: &[OsString]) -> i32 {
             }
             Some(link) => match ask(&link.peer, STOP, None).await {
                 Ok(v) => {
-                    // Until it lets its clients go they may still call it.
-                    for _ in 0..200 {
-                        if link.peer.is_transport_closed() {
-                            break;
+                    let pid = v["pid"].as_i64().unwrap_or_default();
+                    let end = Instant::now() + CLOSE_LIMIT + Duration::from_secs(10);
+                    while !link.peer.is_transport_closed() || runs(pid) {
+                        if Instant::now() >= end {
+                            eprintln!("ssh-mcp: process {pid} did not end: {v:#}");
+                            return 1;
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
@@ -511,6 +513,15 @@ pub async fn command(args: &[OsString]) -> i32 {
             2
         }
     }
+}
+
+/// Whether the process runs. On Windows only its closed pipe tells.
+fn runs(pid: i64) -> bool {
+    #[cfg(unix)]
+    // SAFETY: signal 0 only checks that the process is there.
+    return pid > 0 && unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    #[cfg(windows)]
+    return pid < 0;
 }
 
 /// The daemon itself. The proxy that started it holds the election lock.

@@ -1001,30 +1001,107 @@ pub(crate) async fn connect_raw(
     via: Option<SshHandle>,
 ) -> Result<SshHandle, russh::Error> {
     let config = client_config(&check.known_algorithms());
-    let handler = |via| VpsClientHandler {
-        check: check.clone(),
-        forward_to,
-        forwarded: Default::default(),
-        _via: via,
-    };
+    // russh runs the session in a task of its own, which goes on when the
+    // server falls silent during the key exchange. So on a failure we close
+    // its stream.
+    let cut = CancellationToken::new();
+    let guard = cut.clone().drop_guard();
     let connect = async {
-        let Some(jump) = via else {
-            return russh::client::connect(config, (host, port), handler(None)).await;
+        let (read, write): (Reader, Writer) = match &via {
+            None => {
+                let stream = tokio::net::TcpStream::connect((host, port)).await?;
+                let (read, write) = stream.into_split();
+                (Box::new(read), Box::new(write))
+            }
+            Some(jump) => {
+                let channel = jump
+                    .channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0)
+                    .await?;
+                let (read, write) = tokio::io::split(channel.into_stream());
+                (Box::new(read_ahead(read)), Box::new(write))
+            }
         };
-        let stream = jump
-            .channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0)
-            .await?
-            .into_stream();
-        russh::client::connect_stream(config, stream, handler(Some(jump))).await
+        let stream = tokio::io::join(Cuttable::new(read, cut), write);
+        let handler = VpsClientHandler {
+            check: check.clone(),
+            forward_to,
+            forwarded: Default::default(),
+            _via: via,
+        };
+        russh::client::connect_stream(config, stream, handler).await
     };
-    tokio::time::timeout(CONNECT_TIMEOUT, connect)
+    let handle = tokio::time::timeout(CONNECT_TIMEOUT, connect)
         .await
-        .unwrap_or(Err(russh::Error::ConnectionTimeout))
+        .unwrap_or(Err(russh::Error::ConnectionTimeout))?;
+    guard.disarm();
+    Ok(handle)
+}
+
+type Reader = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
+type Writer = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
+
+/// A reader that ends when its token is cancelled.
+struct Cuttable {
+    read: Reader,
+    cut: std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+}
+
+impl Cuttable {
+    fn new(read: Reader, cut: CancellationToken) -> Self {
+        Self {
+            read,
+            cut: Box::pin(cut.cancelled_owned()),
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for Cuttable {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.cut.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.read).poll_read(cx, buf)
+    }
+}
+
+/// Most that [`read_ahead`] holds. The server sends no more than the open
+/// windows of its channels, 2 MB each, before we read, so an honest one does
+/// not get there.
+const READ_AHEAD: usize = 256 * 1024 * 1024;
+
+/// Take everything from `read` at once and hold it until it is wanted.
+///
+/// A russh session does not read while it writes. When it runs through a
+/// channel of another one, its writes wait until the outer session reads a
+/// window update, and that one waits until somebody takes the data of the
+/// channel. Without this the two wait for each other for ever.
+pub(crate) fn read_ahead(
+    mut read: impl tokio::io::AsyncRead + Send + Unpin + 'static,
+) -> impl tokio::io::AsyncRead + Send + Unpin {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (out, mut hold) = tokio::io::simplex(READ_AHEAD);
+    tokio::spawn(async move {
+        let mut buf = vec![0; 64 * 1024];
+        while let Ok(n @ 1..) = read.read(&mut buf).await {
+            // Full: end the connection rather than wait for ever.
+            let put = tokio::time::timeout(CONNECT_TIMEOUT, hold.write_all(&buf[..n]));
+            if !matches!(put.await, Ok(Ok(()))) {
+                tracing::warn!("a connection through a jump host does not read; closing it");
+                break;
+            }
+        }
+        let _ = hold.shutdown().await;
+    });
+    out
 }
 
 /// Limit for the TCP connect and the key exchange. The system's own limit is
 /// over a minute.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 20 });
 
 /// How long SFTP and new sessions wait for a free channel.
 const CHANNEL_WAIT: Duration = Duration::from_secs(60);
