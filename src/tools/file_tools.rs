@@ -155,7 +155,8 @@ impl SshMcpServer {
         &self,
         Parameters(params): Parameters<CronParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let cmd = plan_cron(&params).map_err(invalid_err)?.command;
+        let plan = plan_cron(&params).map_err(invalid_err)?;
+        let cmd = plan.script.unwrap_or(plan.command);
 
         // A change reads the table and writes it back: one at a time per
         // server, or parallel calls lose each other's lines.
@@ -263,24 +264,30 @@ pub(crate) fn plan_cron(p: &CronParams) -> Result<Plan, String> {
          case \"$e\" in *'no crontab'*|*'No such file'*) c= ;; \
          *) echo \"cannot read the crontab, nothing changed: $e\" >&2; exit 1 ;; esac; }}; "
     );
+    // A script that did not stop after its timeout must not write an old table
+    // over the change of a later call.
+    let unchanged = format!(
+        "[ \"$({user_flag}-l 2>/dev/null)\" = \"$c\" ] || \
+         {{ echo 'the crontab was changed meanwhile, nothing written' >&2; exit 1; }}; "
+    );
     let action = p.action.as_str();
-    let (class, cmd) = match action {
-        "list" => (
-            Class::R,
-            format!("{user_flag}-l 2>/dev/null || echo '(no crontab)'"),
-        ),
+    let (shown, script) = match action {
+        "list" => {
+            let list = format!("{user_flag}-l 2>/dev/null || echo '(no crontab)'");
+            return Ok(Plan::new(Class::R, Some(action), list));
+        }
         "add" => {
             let entry = p
                 .entry
                 .as_deref()
                 .filter(|e| !e.trim().is_empty())
                 .ok_or("'entry' required for add action")?;
+            let entry = shell_quote(entry);
             (
-                Class::W,
+                format!("{user_flag}add {entry}"),
                 format!(
-                    "{read}{{ [ -z \"$c\" ] || printf '%s\\n' \"$c\"; printf '%s\\n' {}; }} \
-                     | {user_flag}-",
-                    shell_quote(entry)
+                    "{read}{unchanged}{{ [ -z \"$c\" ] || printf '%s\\n' \"$c\"; printf '%s\\n' {entry}; }} \
+                     | {user_flag}-"
                 ),
             )
         }
@@ -296,10 +303,10 @@ pub(crate) fn plan_cron(p: &CronParams) -> Result<Plan, String> {
             }
             let pattern = shell_quote(pattern);
             (
-                Class::W,
+                format!("{user_flag}remove {pattern}"),
                 format!(
                     "{read}n=$(printf '%s\\n' \"$c\" | grep -cF -- {pattern}); \
-                     if [ \"$n\" = 0 ]; then echo 'no line matches, nothing changed' >&2; exit 1; fi; \
+                     if [ \"$n\" = 0 ]; then echo 'no line matches, nothing changed' >&2; exit 1; fi; {unchanged}\
                      printf '%s\\n' \"$c\" | grep -vF -- {pattern} | {user_flag}- \
                      && echo \"removed lines: $n\""
                 ),
@@ -311,7 +318,7 @@ pub(crate) fn plan_cron(p: &CronParams) -> Result<Plan, String> {
             ))
         }
     };
-    Ok(Plan::new(class, Some(action), cmd))
+    Ok(Plan::new(Class::W, Some(action), shown).script(script))
 }
 
 #[cfg(test)]
@@ -373,13 +380,14 @@ mod tests {
              if [ \"$1\" = -l ]; then\n\
              if [ -e broken ]; then echo 'disk error' >&2; exit 1; fi\n\
              if [ -e table ]; then cat table; else echo 'no crontab for x' >&2; exit 1; fi\n\
+             if [ -e later ]; then mv later table; fi\n\
              else cat > table; fi\n",
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
         let run = |v: serde_json::Value| {
-            let cmd = plan_cron(&cron(v)).unwrap().command;
+            let cmd = plan_cron(&cron(v)).unwrap().script.unwrap();
             let mut sh = std::process::Command::new("sh");
             let out = sh.arg("-c").arg(cmd).env("PATH", &path).output().unwrap();
             out.status.success()
@@ -396,6 +404,15 @@ mod tests {
         assert!(!add("* * * * * c") && !remove("-b"));
         assert_eq!(now(), "* * * * * a \\n %\n* * * * * -b\n");
         std::fs::remove_file(dir.join("broken")).unwrap();
+        // Another call changes the table between the read and the write.
+        for change in [&(|| add("* * * * * c")) as &dyn Fn() -> bool, &|| {
+            remove("-b")
+        }] {
+            std::fs::write(dir.join("later"), "* * * * * -b\n* * * * * new\n").unwrap();
+            assert!(!change());
+            assert_eq!(now(), "* * * * * -b\n* * * * * new\n");
+            std::fs::write(&table, "* * * * * a \\n %\n* * * * * -b\n").unwrap();
+        }
         assert!(remove("-b"));
         assert_eq!(now(), "* * * * * a \\n %\n");
         std::fs::remove_dir_all(&dir).ok();
@@ -442,6 +459,45 @@ mod tests {
         let table = std::fs::read_to_string(dir.join("table")).unwrap();
         assert_eq!(table.lines().count(), 6, "{table}");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn cron_changes_can_be_allowed_and_denied() {
+        use crate::inventory::{Confirm, Mode};
+        use crate::policy::{decide, Decision, Settings};
+        let plan = |v| plan_cron(&cron(v)).unwrap();
+        let add = plan(
+            json!({"server": "s", "action": "add", "user": "www", "sudo": true,
+                              "entry": "*/5 * * * * /srv/a.sh; true > /dev/null | cat"}),
+        );
+        assert_eq!(
+            add.command,
+            "sudo crontab -u www add '*/5 * * * * /srv/a.sh; true > /dev/null | cat'"
+        );
+        let ok = |plan: &Plan, allow: &str, deny: &str| {
+            let list = |p: &str| match p {
+                "" => vec![],
+                p => vec![p.to_string()],
+            };
+            let s = Settings {
+                server: "s".into(),
+                mode: Mode::Restricted,
+                confirm: Confirm::Never,
+                allow: list(allow),
+                deny: list(deny),
+            };
+            matches!(decide(&s, plan), Decision::Allow(_))
+        };
+        let pattern = r"^sudo crontab -u www add '.* /srv/a\.sh";
+        assert!(ok(&add, pattern, ""));
+        assert!(!ok(&add, "", ""));
+        assert!(!ok(&add, "^sudo crontab -u www -l$", ""));
+        // The script that runs has `crontab -u www -`.
+        assert!(!ok(&add, pattern, r"crontab .*-\s*$"));
+        let sly = plan(json!({"server": "s", "action": "add", "entry": "* * * * * $(id)"}));
+        assert!(!ok(&sly, "^crontab add", ""));
+        let remove = plan(json!({"server": "s", "action": "remove", "pattern": "a b"}));
+        assert!(ok(&remove, "^crontab remove 'a b'$", ""));
     }
 
     #[test]

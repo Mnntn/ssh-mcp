@@ -282,7 +282,7 @@ async fn agent_auth<H: Handler>(
     handle: &mut Handle<H>,
     user: &str,
 ) -> Result<Option<String>, String> {
-    let Some(mut agent) = connect_agent().await else {
+    let Some((_, mut agent)) = live_agent().await else {
         return Ok(None);
     };
 
@@ -334,31 +334,48 @@ async fn agent_auth<H: Handler>(
     ))
 }
 
-#[cfg(unix)]
-async fn connect_agent() -> Option<DynAgent> {
-    let socket = std::env::var("SSH_AUTH_SOCK").ok()?;
-    match AgentClient::connect_uds(&socket).await {
-        Ok(client) => Some(client.dynamic()),
-        Err(e) => {
-            tracing::debug!(socket, error = %e, "ssh-agent unavailable");
-            None
-        }
-    }
+/// `SSH_AUTH_SOCK` of the client that connected last (ADR 0002, 4). The daemon
+/// outlives the chat it got its environment from, and its agent may be gone.
+static CLIENT_AGENT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_client_agent(socket: String) {
+    *CLIENT_AGENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(socket);
 }
 
-#[cfg(windows)]
-async fn connect_agent() -> Option<DynAgent> {
+/// Agent sockets to try: our own, then that of the last client.
+fn agent_sockets() -> Vec<String> {
+    let own = std::env::var("SSH_AUTH_SOCK").ok();
     // Windows OpenSSH exposes the agent as a named pipe. SSH_AUTH_SOCK is
     // honoured first so WSL/Git-Bash style bridges keep working.
-    let pipe = std::env::var("SSH_AUTH_SOCK")
-        .unwrap_or_else(|_| r"\\.\pipe\openssh-ssh-agent".to_string());
-    match AgentClient::connect_named_pipe(&pipe).await {
-        Ok(client) => Some(client.dynamic()),
-        Err(e) => {
-            tracing::debug!(pipe, error = %e, "ssh-agent unavailable");
-            None
+    #[cfg(windows)]
+    let own = own.or_else(|| Some(r"\\.\pipe\openssh-ssh-agent".into()));
+    let client = CLIENT_AGENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut out: Vec<String> = own.into_iter().chain(client).collect();
+    out.dedup();
+    out
+}
+
+/// The first agent socket that answers, with a client connected to it.
+async fn live_agent() -> Option<(String, DynAgent)> {
+    for socket in agent_sockets() {
+        #[cfg(unix)]
+        let client = AgentClient::connect_uds(&socket).await;
+        #[cfg(windows)]
+        let client = AgentClient::connect_named_pipe(&socket).await;
+        match client {
+            Ok(client) => return Some((socket, client.dynamic())),
+            Err(e) => tracing::debug!(socket, error = %e, "ssh-agent unavailable"),
         }
     }
+    None
+}
+
+/// `SSH_AUTH_SOCK` for a child process that runs the system `ssh`.
+pub async fn live_agent_socket() -> Option<String> {
+    live_agent().await.map(|(socket, _)| socket)
 }
 
 /// RSA signature algorithm the server actually accepts.

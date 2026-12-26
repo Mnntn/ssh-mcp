@@ -12,7 +12,7 @@ For this task the agent can discover the `staging` group with `ssh_list_servers`
 
 We used [mcp-ssh-manager](https://github.com/bvisible/mcp-ssh-manager) with multiple coding agents. Each stdio client started another Node.js process and maintained its own SSH connections. Even idle agents had a measurable cost. We also wanted every client to check the same host keys and apply the same rules before running a command.
 
-We forked [SSH-Connect](https://github.com/mixelpixx/SSH-Connect), a Rust MCP server with a local connection broker. We kept the broker and focused the fork on Linux administration. The first process owns the SSH connections. Other processes forward calls to it. The owner resolves the inventory, checks policy and records decisions. Each client still starts a process.
+We forked [SSH-Connect](https://github.com/mixelpixx/SSH-Connect), a Rust MCP server with a local connection broker. We kept the broker and focused the fork on Linux administration. One background process owns the SSH connections and outlives the clients. The process of each client forwards calls to it. The owner resolves the inventory, checks policy and records decisions.
 
 ## How it compares with Node.js
 
@@ -114,4 +114,4 @@ These rules help prevent mistakes. An agent with local shell access may be able 
 
 The [operator guide](docs/reference.md) covers all 29 tools, [Postgres](docs/reference.md#postgres), configuration and broker recovery. The repository also includes [skills](skills/) and [Claude agents](.claude/agents/).
 
-Run `cargo test --locked --bin ssh-mcp` to test locally. [MIT license](LICENSE).
+Run `cargo test --locked` to test locally. [MIT license](LICENSE).

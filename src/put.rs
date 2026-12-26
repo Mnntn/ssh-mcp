@@ -51,7 +51,7 @@ pub(crate) fn remote_path(path: &str) -> &str {
 /// - The staged file is private while it is written. Only then it gets the
 ///   owner, group and mode of the old one.
 /// - When we could not give the new file its old owner or group, when the old
-///   one has an ACL, or when we may not create files in the directory, the old
+///   one has an ACL or a second hard link, or when we may not create files in the directory, the old
 ///   file is rewritten in place.
 fn script(p: &Put, size: usize, id: &str) -> String {
     // `=rw` stands for the default mode of a new file: chmod applies the umask.
@@ -118,6 +118,8 @@ if [ "$got" -ne {size} ]; then echo "got $got of {size} bytes; nothing was chang
 if [ -n "$old" ]; then :
 {backup}  # Entries that the staged file got from its directory are not of the old one.
   if acl "$d" || acl "$t"; then place=1; fi
+  # Its other names must see the new content too.
+  if [ "$(ls -ldn -- "$d" | {{ read -r _ n _; echo "$n"; }})" != 1 ]; then place=1; fi
   if [ -z "$place" ] && [ "$(ids "$d")" != "$(ids "$t")" ]; then
     chown "$(ids "$d")" "$t" 2>/dev/null || place=1
   fi
@@ -134,7 +136,7 @@ trap '' HUP INT TERM
 if {{ {{ [ -z "$mode" ] || chmod "$mode" "$d"; }} && cat "$t"; }} > "$d"; then
   # The write cleared setuid and setgid.
   [ -z "$mode" ] || chmod "$mode" "$d"
-  echo "rewritten in place, to keep its owner, group or ACL"
+  echo "rewritten in place, to keep its owner, group, ACL or hard links"
 else
   trap - EXIT
   echo "the rewrite of $d failed and left it incomplete; the whole new content is in $t" >&2
@@ -405,6 +407,24 @@ mod tests {
         assert!(!ok && out.contains("cannot set permissions"), "{out}");
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         std::fs::remove_file(&file).ok();
+    }
+
+    #[test]
+    fn every_name_of_a_file_sees_the_new_content() {
+        let file = std::env::temp_dir().join(format!("smt-{}", uuid::Uuid::new_v4().simple()));
+        let other = file.with_extension("link");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::hard_link(&file, &other).unwrap();
+        let path = file.display().to_string();
+        let p = Put {
+            path: &path,
+            ..Put::default()
+        };
+        let (ok, out) = run(script(&p, 3, &test_id()), b"new");
+        assert!(ok && out.contains("rewritten in place"), "{out}");
+        assert_eq!(std::fs::read(&other).unwrap(), b"new");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(&other).unwrap();
     }
 
     /// The connection drops during the transfer: EOF comes early.

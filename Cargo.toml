@@ -1,6 +1,6 @@
 [package]
 name = "ssh-mcp"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "ssh-mcp — SSH administration of Linux servers as an MCP server (Rust)"
 license = "MIT"

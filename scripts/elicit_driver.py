@@ -4,11 +4,11 @@ Usage: python3 -I scripts/elicit_driver.py <binary> <short-workdir>
 The workdir path must be short: it holds the broker's Unix socket (macOS
 limits socket paths to 104 bytes). `mktemp -d` is fine.
 
-Starts the real binary as owner and as proxy (same XDG_RUNTIME_DIR) with a
+Starts the real binary for each client (same XDG_RUNTIME_DIR, so one daemon) with a
 test inventory: server `uw`, unrestricted, confirm = "writes", address
 127.0.0.1:1 (nothing listens there). Checks:
-  (a) direct client: accept passes the policy, decline and cancel refuse;
-  (b) the same through the broker proxy, and a client without elicitation
+  (a) the client that started the daemon: accept passes the policy, decline and cancel refuse;
+  (b) the same with a second client, and a client without elicitation
       gets "unsupported".
 "Passes the policy" shows as an SSH connect error to 127.0.0.1:1: no SSH
 connection is ever made. The audit log goes to the workdir.
@@ -112,7 +112,7 @@ time.sleep(0.5)
 proxy = Client("proxy")
 plain_owner = None
 try:
-    scenario("(a) direct", owner)
+    scenario("(a) first client", owner)
     scenario("(b) proxy", proxy)
     plain = Client("proxy-noelicit", elicit=False)
     t = plain.call("accept")
@@ -122,6 +122,7 @@ try:
 finally:
     proxy.close()
     owner.close()
+    subprocess.run([BIN, "daemon", "stop"], env=ENV, stdout=subprocess.DEVNULL)
 
 audit = [json.loads(l) for l in open(os.path.join(WORK, "audit.jsonl"))]
 decisions = sorted({a["decision"] for a in audit if a["phase"] == "decision"})

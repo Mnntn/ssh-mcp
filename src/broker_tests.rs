@@ -74,15 +74,15 @@ fn process(dir: &Path, name: &str) -> Proc {
 /// Make `p` the owner at `sock`. The returned task is the owner: aborting it
 /// closes the socket and every proxy connection, as when the process exits.
 async fn start_owner(p: &Proc, sock: &Path) -> tokio::task::JoinHandle<()> {
-    let Election::Owner(listener) = broker::elect_at(sock.to_path_buf()).await else {
+    let Election::Owner(listener) = broker::elect_at(sock.to_path_buf(), None).await else {
         panic!("expected to become the owner");
     };
-    tokio::spawn(broker::serve_owner(listener, p.server.clone()))
+    tokio::spawn(crate::daemon::serve(listener, p.server.clone(), None))
 }
 
 /// Make `p` a proxy at `sock` and return its link.
 async fn start_proxy(p: &mut Proc, sock: &Path) -> Arc<ProxyLink> {
-    let Election::Proxy(link) = broker::elect_at(sock.to_path_buf()).await else {
+    let Election::Proxy(link) = broker::elect_at(sock.to_path_buf(), None).await else {
         panic!("expected to become a proxy");
     };
     p.server.role = ServerRole::Proxy(link.clone());
@@ -350,11 +350,11 @@ fn the_socket_directory_and_socket_are_private() {
 fn a_long_socket_path_moves_to_tmp() {
     let base = PathBuf::from(format!("/var/{}", "x".repeat(150)));
     let path = broker::socket_path_in(&base, 501).unwrap();
-    assert_eq!(path, PathBuf::from("/tmp/ssh-mcp-501/broker-v1.sock"));
+    assert_eq!(path, PathBuf::from("/tmp/ssh-mcp-501/broker-v2.sock"));
 
     let short = PathBuf::from("/run/user/501");
     assert_eq!(
         broker::socket_path_in(&short, 501).unwrap(),
-        PathBuf::from("/run/user/501/ssh-mcp-501/broker-v1.sock")
+        PathBuf::from("/run/user/501/ssh-mcp-501/broker-v2.sock")
     );
 }
