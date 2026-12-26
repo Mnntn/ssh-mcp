@@ -41,6 +41,73 @@ pub struct HostDefaults {
     /// `HostKeyAlias`, `UserKnownHostsFile`, `GlobalKnownHostsFile`,
     /// `HashKnownHosts`.
     pub known_hosts: crate::known_hosts::SshKnownHosts,
+    pub proxy: Proxy,
+}
+
+/// How `ssh` reaches a host that has a proxy.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum Proxy {
+    #[default]
+    None,
+    /// `ProxyJump`, in the order of connecting.
+    Jump(Vec<Jump>),
+    /// `ProxyCommand`, which ssh-mcp does not run.
+    Command,
+}
+
+/// One host of `ProxyJump`. What it leaves out comes from its own `Host`
+/// block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Jump {
+    pub user: Option<String>,
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+impl Jump {
+    /// `[user@]host[:port]`, also as an `ssh://` address and with an IPv6
+    /// address in brackets.
+    fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let text = text.strip_prefix("ssh://").unwrap_or(text);
+        let (user, rest) = match text.rsplit_once('@') {
+            Some((user, rest)) => (Some(user.to_string()), rest),
+            None => (None, text),
+        };
+        let (host, port) = match rest.strip_prefix('[') {
+            Some(rest) => {
+                let (host, after) = rest.split_once(']')?;
+                (host, after.strip_prefix(':'))
+            }
+            None => match rest.split_once(':') {
+                // An IPv6 address without brackets has no port.
+                Some((_, port)) if port.contains(':') => (rest, None),
+                Some((host, port)) => (host, Some(port)),
+                None => (rest, None),
+            },
+        };
+        let port = match port {
+            Some(p) => Some(p.parse().ok()?),
+            None => None,
+        };
+        (!host.is_empty()).then(|| Self {
+            user,
+            host: host.to_string(),
+            port,
+        })
+    }
+}
+
+/// The value of `proxyjump`. An entry that cannot be read must not lead to a
+/// direct connection, so it counts as a proxy we do not know.
+fn parse_proxy_jump(value: &str) -> Proxy {
+    if value == "none" {
+        return Proxy::None;
+    }
+    match value.split(',').map(Jump::parse).collect() {
+        Some(jumps) => Proxy::Jump(jumps),
+        None => Proxy::Command,
+    }
 }
 
 /// Resolve `alias` the way `ssh` itself would, by asking it: `ssh -G <alias>`
@@ -131,6 +198,8 @@ async fn ssh_g(alias: &str, config: Option<&Path>) -> HostDefaults {
                 defaults.known_hosts.global_files =
                     value.split_whitespace().map(expand_home).collect()
             }
+            "proxyjump" => defaults.proxy = parse_proxy_jump(value),
+            "proxycommand" if value != "none" => defaults.proxy = Proxy::Command,
             "hashknownhosts" => defaults.known_hosts.hash = value == "yes",
             _ => {}
         }
@@ -547,6 +616,45 @@ mod tests {
         std::fs::remove_file(&path).ok();
 
         assert_eq!(resolved.username, local_username());
+    }
+
+    #[tokio::test]
+    async fn proxies_are_read_as_ssh_prints_them() {
+        if ssh_missing() {
+            return;
+        }
+        let path = temp_config(
+            "Host one\n\tProxyJump gate\n\
+             Host many\n\tProxyJump a@h1:2222,[::1]:23,ssh://x@h3:24\n\
+             Host cmd\n\tProxyCommand nc %h %p\n\
+             Host off\n\tProxyJump none\n",
+        );
+        let proxy = |alias: &'static str| {
+            let path = path.clone();
+            async move { lookup_in(alias, &path).await.proxy }
+        };
+        let jump = |user: Option<&str>, host: &str, port| Jump {
+            user: user.map(str::to_string),
+            host: host.into(),
+            port,
+        };
+        assert_eq!(
+            proxy("one").await,
+            Proxy::Jump(vec![jump(None, "gate", None)])
+        );
+        assert_eq!(
+            proxy("many").await,
+            Proxy::Jump(vec![
+                jump(Some("a"), "h1", Some(2222)),
+                jump(None, "::1", Some(23)),
+                jump(Some("x"), "h3", Some(24)),
+            ])
+        );
+        assert_eq!(proxy("cmd").await, Proxy::Command);
+        assert_eq!(proxy("off").await, Proxy::None);
+        assert_eq!(proxy("other").await, Proxy::None);
+        std::fs::remove_file(&path).ok();
+        assert_eq!(parse_proxy_jump("h:port"), Proxy::Command);
     }
 
     #[test]

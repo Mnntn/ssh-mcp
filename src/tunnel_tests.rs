@@ -25,6 +25,7 @@ use crate::server::SshMcpServer;
 #[derive(Clone, Default)]
 struct Sshd {
     conns: Arc<AtomicUsize>,
+    live: Arc<AtomicUsize>,
     handles: Arc<std::sync::Mutex<Vec<russh::server::Handle>>>,
 }
 
@@ -107,6 +108,9 @@ async fn start_sshd() -> (u16, Sshd) {
         keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[7u8; 32]))],
         auth_rejection_time: Duration::from_millis(1),
         auth_rejection_time_initial: Some(Duration::ZERO),
+        // OpenSSH reads on while it writes; a russh server does not, unless
+        // there is room for all that may come.
+        channel_buffer_size: 100_000,
         ..Default::default()
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -116,11 +120,18 @@ async fn start_sshd() -> (u16, Sshd) {
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             state.conns.fetch_add(1, Ordering::SeqCst);
+            let (read, write) = stream.into_split();
+            let stream = tokio::io::join(crate::server::read_ahead(read), write);
             if let Ok(running) =
                 russh::server::run_stream(config.clone(), stream, Conn::default()).await
             {
                 state.handles.lock().unwrap().push(running.handle());
-                tokio::spawn(running);
+                state.live.fetch_add(1, Ordering::SeqCst);
+                let live = state.live.clone();
+                tokio::spawn(async move {
+                    let _ = running.await;
+                    live.fetch_sub(1, Ordering::SeqCst);
+                });
             }
         }
     });
@@ -459,4 +470,192 @@ async fn bad_arguments_are_refused_before_connecting() {
         rig.call("ssh_tunnel_create", args).await.unwrap_err();
     }
     assert_eq!(rig.sshd.conns.load(Ordering::SeqCst), 0);
+}
+
+// ── ProxyJump (#49) ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_command_goes_through_the_jump_hosts() {
+    use crate::server::tests::{owner_with_ssh_config, start_server, test_host_key};
+    let (target, counters) = start_server().await;
+    let (port_a, gate_a) = start_sshd().await;
+    let (port_b, gate_b) = start_sshd().await;
+    // `pj-b` is reached through `pj-a`, by its own block.
+    let config = format!(
+        "Host pj-target\n\tProxyJump pj-b\n\
+         Host pj-b\n\tHostName 127.0.0.1\n\tPort {port_b}\n\tUser b\n\tProxyJump a@pj-a:{port_a}\n\
+         Host pj-a\n\tHostName 127.0.0.1\n\
+         Host pj-loop\n\tHostName 127.0.0.1\n\tProxyJump pj-loop\n\
+         Host pj-cmd\n\tHostName 127.0.0.1\n\tProxyCommand nc %h %p\n"
+    );
+    let (mcp, dir) = owner_with_ssh_config("pj-target", target, &config);
+    for host in ["PJ_A", "PJ_B"] {
+        std::env::set_var(format!("SSH_MCP_{host}_PASSWORD"), "pw");
+    }
+    let trust = |port: u16| {
+        let name = format!("[127.0.0.1]:{port}");
+        crate::known_hosts::append(&mcp.known_hosts.own, &name, &test_host_key(7), false).unwrap()
+    };
+
+    // The key of each jump host is checked, before the next one is asked.
+    let e = mcp.exec("pj-target", "hi", 5_000).await.unwrap_err();
+    assert!(
+        e.message.contains("jump host 'pj-a'") && e.message.contains("is unknown"),
+        "{e}"
+    );
+    trust(port_a);
+    let e = mcp.exec("pj-target", "hi", 5_000).await.unwrap_err();
+    assert!(
+        e.message.contains("jump host 'pj-b'") && e.message.contains("is unknown"),
+        "{e}"
+    );
+    assert_eq!(counters.conns.load(Ordering::SeqCst), 0);
+    trust(port_b);
+    mcp.exec("pj-target", "hi", 5_000).await.unwrap();
+    assert_eq!(counters.conns.load(Ordering::SeqCst), 1);
+    let live = || {
+        (
+            gate_a.live.load(Ordering::SeqCst),
+            gate_b.live.load(Ordering::SeqCst),
+        )
+    };
+    assert_eq!(live(), (1, 1));
+
+    // The connections to the jump hosts end with the one to the server.
+    mcp.pool.remove("pj-target").await;
+    for _ in 0..100 {
+        if live() == (0, 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(live(), (0, 0));
+
+    for (alias, why) in [("pj-loop", "jump to itself"), ("pj-cmd", "ProxyCommand")] {
+        let e = mcp.exec(alias, "hi", 5_000).await.unwrap_err();
+        assert!(e.message.contains(why), "{e}");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// A server `name` behind one jump host, with `target` as its port.
+async fn behind_a_jump(name: &str, target: u16) -> (SshMcpServer, std::path::PathBuf, Sshd) {
+    use crate::server::tests::{owner_with_ssh_config, test_host_key};
+    let (port, gate) = start_sshd().await;
+    let config = format!(
+        "Host {name}\n\tProxyJump {name}-gate\n\
+         Host {name}-gate\n\tHostName 127.0.0.1\n\tPort {port}\n\tUser g\n"
+    );
+    let (mcp, dir) = owner_with_ssh_config(name, target, &config);
+    let stem = crate::inventory::env_stem(&format!("{name}-gate"));
+    std::env::set_var(format!("SSH_MCP_{stem}_PASSWORD"), "pw");
+    let known = format!("[127.0.0.1]:{port}");
+    crate::known_hosts::append(&mcp.known_hosts.own, &known, &test_host_key(7), false).unwrap();
+    (mcp, dir, gate)
+}
+
+/// Parallel traffic in both directions, far over every window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_jump_host_carries_much_data_both_ways() {
+    const SIZE: usize = 12 * 1024 * 1024;
+    let (target, _sshd) = start_sshd().await;
+    let (mcp, dir, _gate) = behind_a_jump("pj-bulk", target).await;
+    let inv = dir.join("servers.toml");
+    let text = std::fs::read_to_string(&inv).unwrap();
+    std::fs::write(
+        &inv,
+        format!("{text}mode = \"unrestricted\"\naudit = false\n"),
+    )
+    .unwrap();
+    let (a, b) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(async move { mcp.serve(a).await.unwrap() });
+    let client = ().serve(b).await.unwrap();
+    let args = local("pj-bulk", start_echo().await);
+    let req = CallToolRequestParams::new("ssh_tunnel_create")
+        .with_arguments(args.as_object().unwrap().clone());
+    let answer = client.peer().call_tool(req).await.unwrap();
+    let text = answer.content[0].as_text().unwrap().text.clone();
+    let port = port_of(&serde_json::from_str(&text).unwrap(), "listen");
+
+    let mut all = JoinSet::new();
+    for _ in 0..4 {
+        all.spawn(async move {
+            let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (mut r, mut w) = s.into_split();
+            let send = tokio::spawn(async move {
+                let block = vec![7u8; 64 * 1024];
+                for _ in 0..SIZE / block.len() {
+                    w.write_all(&block).await.unwrap();
+                }
+                w
+            });
+            let mut got = vec![0; SIZE];
+            r.read_exact(&mut got).await.unwrap();
+            assert!(got.iter().all(|b| *b == 7));
+            drop(send.await.unwrap());
+        });
+    }
+    let done = tokio::time::timeout(Duration::from_secs(90), async {
+        while let Some(r) = all.join_next().await {
+            r.unwrap();
+        }
+    });
+    done.await
+        .expect("the traffic through the jump host stalled");
+    drop(server);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Servers that go silent: after the banner, or before it, or that do not even
+/// close when we do.
+#[tokio::test]
+async fn a_silent_server_leaves_no_connection_behind() {
+    tokio::join!(
+        silent("pj-silent-a", b"SSH-2.0-silent\r\n", false),
+        silent("pj-silent-b", b"", false),
+        silent("pj-silent-c", b"SSH-2.0-silent\r\n", true),
+    );
+}
+
+async fn silent(name: &'static str, banner: &'static [u8], ignores_eof: bool) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let open = Arc::new(AtomicUsize::new(0));
+    let count = open.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let count = count.clone();
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                s.write_all(banner).await.ok();
+                tokio::io::copy(&mut s, &mut tokio::io::sink()).await.ok();
+                if ignores_eof {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                count.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    let (mcp, dir, gate) = behind_a_jump(name, port).await;
+    assert!(mcp.exec(name, "hi", 1_000).await.is_err());
+    let direct_name = format!("{name}-direct");
+    let (direct, dir2) = owner(&direct_name, port);
+    assert!(direct.exec(&direct_name, "hi", 1_000).await.is_err());
+    // The sockets of a server that does not close are not our leak.
+    let left = || {
+        let theirs = match ignores_eof {
+            true => 0,
+            false => open.load(Ordering::SeqCst),
+        };
+        (gate.live.load(Ordering::SeqCst), theirs)
+    };
+    for _ in 0..60 {
+        if left() == (0, 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(left(), (0, 0), "{name}");
+    std::fs::remove_dir_all(dir).ok();
+    std::fs::remove_dir_all(dir2).ok();
 }

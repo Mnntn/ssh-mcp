@@ -119,11 +119,20 @@ impl SshMcpServer {
     }
 
     /// Connect up to the key exchange and return what the server presented.
-    async fn probe(&self, ep: &Endpoint, mut check: HostCheck) -> Result<Seen, ErrorData> {
+    async fn probe(
+        &self,
+        ep: &Endpoint,
+        mut check: HostCheck,
+        use_agent: bool,
+    ) -> Result<Seen, ErrorData> {
         check.probe = true;
         let addr = format!("{}:{}", ep.host, ep.port);
-        let result =
-            tokio::time::timeout(PROBE_TIMEOUT, connect_raw(&ep.host, ep.port, &check, None)).await;
+        let via = self
+            .jump(ep.proxy.clone(), use_agent)
+            .await
+            .map_err(internal_err)?;
+        let connect = connect_raw(&ep.host, ep.port, &check, None, via);
+        let result = tokio::time::timeout(PROBE_TIMEOUT, connect).await;
         if let Some(seen) = check.seen() {
             return Ok(seen);
         }
@@ -196,7 +205,7 @@ impl SshMcpServer {
             })));
         }
 
-        let seen = self.probe(&ep, check.clone()).await?;
+        let seen = self.probe(&ep, check.clone(), server.use_agent).await?;
         let presented = json!({
             "type": seen.key.algorithm().as_str(),
             "fingerprint": known_hosts::fingerprint(&seen.key),

@@ -21,7 +21,7 @@ use crate::inventory::{self, InventoryStore, LoadState, Resolved, Server, ADHOC_
 use crate::known_hosts::{self, HostCheck};
 use crate::policy::{self, Decision, Plan, Settings};
 use crate::session::Sessions;
-use crate::ssh_config::{self, Credentials, HostDefaults};
+use crate::ssh_config::{self, Credentials, HostDefaults, Proxy};
 use crate::state::{
     client_config, exec_command, ChannelSlot, ConnectionPool, ExecError, Remote, SshConnection,
     VpsClientHandler, OUTPUT_LIMIT, PARTIAL_OUTPUT,
@@ -144,6 +144,7 @@ pub(crate) struct Endpoint {
     pub user: Option<String>,
     pub identity_files: Vec<PathBuf>,
     pub known_hosts: known_hosts::SshKnownHosts,
+    pub proxy: Proxy,
     /// What the owner types to check the key by hand (ADR 4.2).
     pub ssh_hint: String,
 }
@@ -169,6 +170,7 @@ impl Endpoint {
             user: server.user.clone().or(d.username),
             identity_files,
             known_hosts: d.known_hosts,
+            proxy: d.proxy,
             ssh_hint,
         }
     }
@@ -280,6 +282,7 @@ impl SshMcpServer {
             Some(&server.name),
             &ep.ssh_hint,
             forward_to,
+            self.jump(ep.proxy, server.use_agent).await?,
         )
         .await?;
         self.note_host_key(server, &check);
@@ -299,6 +302,83 @@ impl SshMcpServer {
         Ok(SshConnection::new(
             session, ep.host, ep.port, username, true,
         ))
+    }
+
+    /// Connect to the jump hosts of `proxy`, each through the one before, and
+    /// return the last connection. Their host keys are always checked
+    /// strictly. The keys, the user and the address of a jump host come from
+    /// its own `Host` block, a password from `SSH_MCP_<HOST>_PASSWORD`.
+    pub(crate) async fn jump(
+        &self,
+        proxy: Proxy,
+        use_agent: bool,
+    ) -> Result<Option<SshHandle>, String> {
+        const MAX_JUMPS: usize = 8;
+        let unsupported = |of: &str| {
+            format!(
+                "{of}~/.ssh/config sets ProxyCommand (or a ProxyJump that ssh-mcp cannot read) \
+                 for this host. ssh-mcp supports only ProxyJump"
+            )
+        };
+        let mut hops = std::collections::VecDeque::new();
+        // The first jump host may have a ProxyJump of its own. For the others
+        // the list says how to reach them, as in OpenSSH.
+        let mut next = proxy;
+        loop {
+            let jumps = match next {
+                Proxy::None => break,
+                Proxy::Command => {
+                    let of = hops
+                        .front()
+                        .map(|(j, _): &(ssh_config::Jump, _)| format!("jump host '{}': ", j.host));
+                    return Err(unsupported(&of.unwrap_or_default()));
+                }
+                Proxy::Jump(jumps) => jumps,
+            };
+            for jump in jumps.into_iter().rev() {
+                let defaults = self.ssh_lookup(&jump.host).await;
+                hops.push_front((jump, defaults));
+            }
+            if hops.len() > MAX_JUMPS {
+                return Err(format!(
+                    "over {MAX_JUMPS} jump hosts: does a jump host in ~/.ssh/config jump to itself?"
+                ));
+            }
+            next = hops
+                .front()
+                .map(|(_, d)| d.proxy.clone())
+                .unwrap_or_default();
+        }
+
+        let mut last = None;
+        for (jump, d) in hops {
+            let of = |e: String| format!("jump host '{}': {e}", jump.host);
+            let host = d.hostname.unwrap_or_else(|| jump.host.clone());
+            let port = jump.port.or(d.port).unwrap_or(22);
+            let username = jump
+                .user
+                .or(d.username)
+                .ok_or_else(|| of("no username: set User in ~/.ssh/config".into()))?;
+            let check = self.host_check(&host, port, &d.known_hosts, HostKeyMode::Strict);
+            let hint = match jump.port {
+                Some(port) => ssh_hint(&jump.host, port),
+                None => format!("ssh {}", jump.host),
+            };
+            let mut session = open_session(&host, port, &check, None, &hint, None, last)
+                .await
+                .map_err(of)?;
+            let (password, passphrase) = inventory::env_secrets(&jump.host);
+            let credentials = Credentials {
+                username,
+                password,
+                identity_files: d.identity_files,
+                passphrase,
+                use_agent,
+            };
+            log_in(&mut session, credentials).await.map_err(of)?;
+            last = Some(session);
+        }
+        Ok(last)
     }
 
     /// Warn and audit what the host key check let through without a match:
@@ -748,6 +828,11 @@ impl SshMcpServer {
                         "cancelled by the client; a command that was already running was told \
                          to stop. Check that it ended before you start it again",
                     )),
+                    // The client may have left before.
+                    _ = self.life.stopped() => Err(internal_err(
+                        "the ssh-mcp daemon was stopped; a command that was already running was \
+                         told to stop. Check that it ended before you start it again",
+                    )),
                     r = run => r,
                 };
                 (r, LAST_EXIT.with(|c| c.get()))
@@ -874,9 +959,10 @@ pub(crate) async fn open_session(
     server: Option<&str>,
     ssh_hint: &str,
     forward_to: Option<u16>,
-) -> Result<russh::client::Handle<VpsClientHandler>, String> {
+    via: Option<SshHandle>,
+) -> Result<SshHandle, String> {
     let addr = format!("{host}:{port}");
-    let result = connect_raw(host, port, check, forward_to).await;
+    let result = connect_raw(host, port, check, forward_to, via).await;
     match result {
         Ok(h) => Ok(h),
         Err(e) => Err(match check.seen() {
@@ -909,30 +995,146 @@ pub(crate) async fn log_in(
         })
 }
 
-/// TCP connect and key exchange only.
+pub(crate) type SshHandle = russh::client::Handle<VpsClientHandler>;
+
+/// TCP connect, or a channel of the jump host `via`, and key exchange only.
 pub(crate) async fn connect_raw(
     host: &str,
     port: u16,
     check: &HostCheck,
     forward_to: Option<u16>,
-) -> Result<russh::client::Handle<VpsClientHandler>, russh::Error> {
+    via: Option<SshHandle>,
+) -> Result<SshHandle, russh::Error> {
     let config = client_config(&check.known_algorithms());
-    let handler = VpsClientHandler {
-        check: check.clone(),
-        forward_to,
-        forwarded: Default::default(),
+    // russh runs the session in a task of its own, which goes on when the
+    // server falls silent during the key exchange. So on a failure we close
+    // its stream.
+    let cut = CancellationToken::new();
+    let guard = cut.clone().drop_guard();
+    let connect = async {
+        let (read, write): (Reader, Writer) = match &via {
+            None => {
+                let stream = tokio::net::TcpStream::connect((host, port)).await?;
+                let (read, write) = stream.into_split();
+                (Box::new(read), Box::new(write))
+            }
+            Some(jump) => {
+                let channel = jump
+                    .channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0)
+                    .await?;
+                let (read, write) = tokio::io::split(channel.into_stream());
+                (Box::new(read_ahead(read)), Box::new(write))
+            }
+        };
+        let stream = tokio::io::join(Cuttable::new(read, cut), write);
+        let handler = VpsClientHandler {
+            check: check.clone(),
+            forward_to,
+            forwarded: Default::default(),
+            _via: via,
+        };
+        russh::client::connect_stream(config, stream, handler).await
     };
-    tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        russh::client::connect(config, (host, port), handler),
-    )
-    .await
-    .unwrap_or(Err(russh::Error::ConnectionTimeout))
+    let handle = tokio::time::timeout(CONNECT_TIMEOUT, connect)
+        .await
+        .unwrap_or(Err(russh::Error::ConnectionTimeout))?;
+    guard.disarm();
+    Ok(handle)
+}
+
+type Reader = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
+type Writer = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
+
+/// A reader that ends when its token is cancelled.
+struct Cuttable {
+    read: Reader,
+    cut: std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+}
+
+impl Cuttable {
+    fn new(read: Reader, cut: CancellationToken) -> Self {
+        Self {
+            read,
+            cut: Box::pin(cut.cancelled_owned()),
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for Cuttable {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.cut.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.read).poll_read(cx, buf)
+    }
+}
+
+/// What [`read_ahead`] returns. Its task ends when this is dropped.
+struct ReadAhead {
+    read: tokio::io::ReadHalf<tokio::io::SimplexStream>,
+    _open: tokio_util::sync::DropGuard,
+}
+
+impl tokio::io::AsyncRead for ReadAhead {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.read).poll_read(cx, buf)
+    }
+}
+
+/// Most that [`read_ahead`] holds. The server sends no more than the open
+/// windows of its channels, 2 MB each, before we read, so an honest one does
+/// not get there.
+const READ_AHEAD: usize = 256 * 1024 * 1024;
+
+/// Take everything from `read` at once and hold it until it is wanted.
+///
+/// A russh session does not read while it writes. When it runs through a
+/// channel of another one, its writes wait until the outer session reads a
+/// window update, and that one waits until somebody takes the data of the
+/// channel. Without this the two wait for each other for ever.
+pub(crate) fn read_ahead(
+    mut read: impl tokio::io::AsyncRead + Send + Unpin + 'static,
+) -> impl tokio::io::AsyncRead + Send + Unpin {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (out, mut hold) = tokio::io::simplex(READ_AHEAD);
+    let open = CancellationToken::new();
+    let closed = open.clone();
+    let pump = async move {
+        let mut buf = vec![0; 64 * 1024];
+        while let Ok(n @ 1..) = read.read(&mut buf).await {
+            // Full: end the connection rather than wait for ever.
+            let put = tokio::time::timeout(CONNECT_TIMEOUT, hold.write_all(&buf[..n]));
+            if !matches!(put.await, Ok(Ok(()))) {
+                tracing::warn!("a connection through a jump host does not read; closing it");
+                break;
+            }
+        }
+        let _ = hold.shutdown().await;
+    };
+    tokio::spawn(async move {
+        // The channel closes only when nobody holds a part of it.
+        tokio::select! {
+            _ = closed.cancelled() => {}
+            _ = pump => {}
+        }
+    });
+    ReadAhead {
+        read: out,
+        _open: open.drop_guard(),
+    }
 }
 
 /// Limit for the TCP connect and the key exchange. The system's own limit is
 /// over a minute.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 20 });
 
 /// How long SFTP and new sessions wait for a free channel.
 const CHANNEL_WAIT: Duration = Duration::from_secs(60);
@@ -1363,7 +1565,11 @@ pub(crate) mod tests {
     }
 
     /// [`owner`] with the given text as the OpenSSH client config.
-    fn owner_with_ssh_config(name: &str, port: u16, ssh_config: &str) -> (SshMcpServer, PathBuf) {
+    pub(crate) fn owner_with_ssh_config(
+        name: &str,
+        port: u16,
+        ssh_config: &str,
+    ) -> (SshMcpServer, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "ssh-mcp-test-server-{}-{}",
             std::process::id(),
