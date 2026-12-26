@@ -16,6 +16,7 @@ use rmcp::service::{Peer, PeerRequestOptions, RoleClient, ServiceError};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::broker::{self, Addr, OwnerListener};
 use crate::server::SshMcpServer;
@@ -51,6 +52,8 @@ pub struct Life {
     phase: watch::Sender<Phase>,
     clients: AtomicUsize,
     calls: AtomicUsize,
+    /// Cancelled when the process is about to exit.
+    stop: CancellationToken,
     /// Set in a daemon. The process of a chat that serves the endpoint itself
     /// cannot be stopped by others.
     daemon: OnceLock<()>,
@@ -62,6 +65,7 @@ impl Default for Life {
             phase: watch::Sender::new(Phase::Open),
             clients: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
+            stop: CancellationToken::new(),
             daemon: OnceLock::new(),
         }
     }
@@ -80,6 +84,11 @@ impl Life {
     pub fn call(self: &Arc<Self>) -> Call {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Call(self.clone())
+    }
+
+    /// Wait until the process is about to exit.
+    pub async fn stopped(&self) {
+        self.stop.cancelled().await
     }
 }
 
@@ -180,6 +189,11 @@ pub(crate) async fn release(peer: &Peer<RoleClient>) -> Result<(), String> {
         .await
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// Ask a daemon to exit. Returns its last status.
+pub(crate) async fn stop(peer: &Peer<RoleClient>) -> Result<Value, String> {
+    ask(peer, STOP, None).await.map_err(|e| e.to_string())
 }
 
 /// Tell the owner who our client is. It only loses a name in the audit log if
@@ -319,9 +333,10 @@ pub async fn serve(listener: OwnerListener, owner: SshMcpServer, limits: Option<
     }
 
     drop(listener);
-    // Time for the answer to `stop` to go out.
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let cut = life.calls.load(Ordering::SeqCst) > 0;
+    life.stop.cancel();
+    // Time for the answers to go out.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     peers.shutdown().await;
     let close = owner.close_all(cut);
     if tokio::time::timeout(CLOSE_LIMIT, close).await.is_err() {
@@ -488,7 +503,7 @@ pub async fn command(args: &[OsString]) -> i32 {
                 println!("not running");
                 0
             }
-            Some(link) => match ask(&link.peer, STOP, None).await {
+            Some(link) => match stop(&link.peer).await {
                 Ok(v) => {
                     let pid = v["pid"].as_i64().unwrap_or_default();
                     let end = Instant::now() + CLOSE_LIMIT + Duration::from_secs(10);
@@ -515,11 +530,15 @@ pub async fn command(args: &[OsString]) -> i32 {
     }
 }
 
-/// Whether the process runs. On Windows only its closed pipe tells.
+/// Whether the process runs; a zombie does not. On Windows only its closed pipe tells.
 fn runs(pid: i64) -> bool {
     #[cfg(unix)]
     // SAFETY: signal 0 only checks that the process is there.
-    return pid > 0 && unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    let there = pid > 0 && unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    #[cfg(unix)]
+    return there
+        && !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, r)| r.starts_with('Z')));
     #[cfg(windows)]
     return pid < 0;
 }

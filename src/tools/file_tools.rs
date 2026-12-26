@@ -258,7 +258,7 @@ pub(crate) fn plan_cron(p: &CronParams) -> Result<Plan, String> {
     };
     // What the policy sees of a change. Not a command that exists: a pattern
     // that allows it must not allow anything to `ssh_exec`.
-    let shown = user_flag.replace("crontab", "vps_cron");
+    let shown = user_flag.replacen("crontab", "vps_cron", 1);
     // The current table in `$c`. Only a user without one starts from nothing:
     // after any other failure a write would erase the table. BusyBox says
     // "can't open 'root': No such file or directory".

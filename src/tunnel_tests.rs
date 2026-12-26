@@ -606,9 +606,18 @@ async fn a_jump_host_carries_much_data_both_ways() {
     std::fs::remove_dir_all(dir).ok();
 }
 
-/// A server that says hello and then nothing.
+/// Servers that go silent: after the banner, or before it, or that do not even
+/// close when we do.
 #[tokio::test]
 async fn a_silent_server_leaves_no_connection_behind() {
+    tokio::join!(
+        silent("pj-silent-a", b"SSH-2.0-silent\r\n", false),
+        silent("pj-silent-b", b"", false),
+        silent("pj-silent-c", b"SSH-2.0-silent\r\n", true),
+    );
+}
+
+async fn silent(name: &'static str, banner: &'static [u8], ignores_eof: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let open = Arc::new(AtomicUsize::new(0));
@@ -618,21 +627,27 @@ async fn a_silent_server_leaves_no_connection_behind() {
             let count = count.clone();
             count.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
-                s.write_all(b"SSH-2.0-silent\r\n").await.ok();
+                s.write_all(banner).await.ok();
                 tokio::io::copy(&mut s, &mut tokio::io::sink()).await.ok();
+                if ignores_eof {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
                 count.fetch_sub(1, Ordering::SeqCst);
             });
         }
     });
-    let (mcp, dir, gate) = behind_a_jump("pj-silent", port).await;
-    assert!(mcp.exec("pj-silent", "hi", 1_000).await.is_err());
-    let (direct, dir2) = owner("pj-silent-direct", port);
-    assert!(direct.exec("pj-silent-direct", "hi", 1_000).await.is_err());
+    let (mcp, dir, gate) = behind_a_jump(name, port).await;
+    assert!(mcp.exec(name, "hi", 1_000).await.is_err());
+    let direct_name = format!("{name}-direct");
+    let (direct, dir2) = owner(&direct_name, port);
+    assert!(direct.exec(&direct_name, "hi", 1_000).await.is_err());
+    // The sockets of a server that does not close are not our leak.
     let left = || {
-        (
-            gate.live.load(Ordering::SeqCst),
-            open.load(Ordering::SeqCst),
-        )
+        let theirs = match ignores_eof {
+            true => 0,
+            false => open.load(Ordering::SeqCst),
+        };
+        (gate.live.load(Ordering::SeqCst), theirs)
     };
     for _ in 0..60 {
         if left() == (0, 0) {
@@ -640,7 +655,7 @@ async fn a_silent_server_leaves_no_connection_behind() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(left(), (0, 0));
+    assert_eq!(left(), (0, 0), "{name}");
     std::fs::remove_dir_all(dir).ok();
     std::fs::remove_dir_all(dir2).ok();
 }

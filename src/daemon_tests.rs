@@ -118,6 +118,28 @@ async fn a_call_goes_on_after_its_client_left() {
 }
 
 #[tokio::test]
+async fn a_stop_also_stops_the_command_of_a_client_that_left() {
+    let limits = Limits {
+        idle: Duration::from_secs(600),
+        alone: Duration::from_secs(600),
+    };
+    let mut rig = rig("dm-stop", limits).await;
+    let mark = rig.dir.join("done");
+    let c = client(&rig.sock).await;
+    let command = format!("sleep 9; touch {}", mark.display());
+    let args = json!({"server": "dm-stop", "command": command});
+    let left = tokio::time::timeout(Duration::from_millis(800), call(&c, "ssh_exec", args));
+    assert!(left.await.is_err());
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let asks = client(&rig.sock).await;
+    daemon::stop(&asks.peer).await.unwrap();
+    assert!(ends(&mut rig.daemon, Duration::from_secs(15)).await);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!mark.exists(), "the command ran on");
+}
+
+#[tokio::test]
 async fn a_session_outlives_its_client_until_the_long_limit() {
     let mut rig = rig("dm-sess", SHORT).await;
     let first = client(&rig.sock).await;

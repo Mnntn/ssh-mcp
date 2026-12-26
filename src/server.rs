@@ -828,6 +828,11 @@ impl SshMcpServer {
                         "cancelled by the client; a command that was already running was told \
                          to stop. Check that it ended before you start it again",
                     )),
+                    // The client may have left before.
+                    _ = self.life.stopped() => Err(internal_err(
+                        "the ssh-mcp daemon was stopped; a command that was already running was \
+                         told to stop. Check that it ended before you start it again",
+                    )),
                     r = run => r,
                 };
                 (r, LAST_EXIT.with(|c| c.get()))
@@ -1068,6 +1073,22 @@ impl tokio::io::AsyncRead for Cuttable {
     }
 }
 
+/// What [`read_ahead`] returns. Its task ends when this is dropped.
+struct ReadAhead {
+    read: tokio::io::ReadHalf<tokio::io::SimplexStream>,
+    _open: tokio_util::sync::DropGuard,
+}
+
+impl tokio::io::AsyncRead for ReadAhead {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.read).poll_read(cx, buf)
+    }
+}
+
 /// Most that [`read_ahead`] holds. The server sends no more than the open
 /// windows of its channels, 2 MB each, before we read, so an honest one does
 /// not get there.
@@ -1084,7 +1105,9 @@ pub(crate) fn read_ahead(
 ) -> impl tokio::io::AsyncRead + Send + Unpin {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (out, mut hold) = tokio::io::simplex(READ_AHEAD);
-    tokio::spawn(async move {
+    let open = CancellationToken::new();
+    let closed = open.clone();
+    let pump = async move {
         let mut buf = vec![0; 64 * 1024];
         while let Ok(n @ 1..) = read.read(&mut buf).await {
             // Full: end the connection rather than wait for ever.
@@ -1095,8 +1118,18 @@ pub(crate) fn read_ahead(
             }
         }
         let _ = hold.shutdown().await;
+    };
+    tokio::spawn(async move {
+        // The channel closes only when nobody holds a part of it.
+        tokio::select! {
+            _ = closed.cancelled() => {}
+            _ = pump => {}
+        }
     });
-    out
+    ReadAhead {
+        read: out,
+        _open: open.drop_guard(),
+    }
 }
 
 /// Limit for the TCP connect and the key exchange. The system's own limit is
